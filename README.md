@@ -16,6 +16,8 @@
 </p>
 
 > **非学校官方应用**：本项目为学生个人学习交流的纯净开源项目，衍生自 [JUWPHub](https://github.com/Inonvation/JUWPHub)（GPL-3.0），与湖南工商大学及任何第三方商业平台均无官方隶属、授权或合作关系。
+>
+> **🤖 构建说明**：本项目由 **Gemini Neon + DeepSeek V4.1** 联合构建完成，作者仅负责 Prompt 优化等职责。
 
 ## ✨ 核心特性
 
