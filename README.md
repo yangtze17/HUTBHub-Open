@@ -17,7 +17,7 @@
 
 > **非学校官方应用**：本项目为学生个人学习交流的纯净开源项目，衍生自 [JUWPHub](https://github.com/Inonvation/JUWPHub)（GPL-3.0），与湖南工商大学及任何第三方商业平台均无官方隶属、授权或合作关系。
 >
-> **🤖 构建说明**：本项目由 **Gemini Neon + DeepSeek V4.1** 联合构建完成，作者仅负责 Prompt 优化等职责。
+> **🤖 构建说明**：本项目由 **Gemini Neon + Gemini Carbon + DeepSeek V4.1** 联合构建完成，作者仅负责 Prompt 优化等职责。
 
 ## ✨ 核心特性
 
@@ -60,6 +60,9 @@ cd android && ./gradlew :app:assembleRelease    # 编译 Release APK
 
 - **[Inonvation/JUWPHub](https://github.com/Inonvation/JUWPHub)**（GPL-3.0）— 整体校园 Hub 架构理念、强智教务课表 DOM 提取口径、课表调课/撤销交互、桌面小组件与百宝箱设计参考
 - **[Glasmio](https://github.com/M4rc0sx/Glasmio)** — Android 实时液态玻璃材质与纯净 Bento 画布视觉灵感参考
+- **腾讯 WorkBuddy** — 感谢提供的免费积分支持
+- **阿里云** — 感谢提供的免费额度支持
+- **Google** — 感谢提供的模型与开发工具支持
 
 ## 📄 License
 
