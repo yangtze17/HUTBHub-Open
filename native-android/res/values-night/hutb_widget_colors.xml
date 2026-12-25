@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="hutb_widget_bg">#161B23</color>
+    <color name="hutb_widget_bg_alt">#1F2530</color>
+    <color name="hutb_widget_ink">#EEF1F5</color>
+    <color name="hutb_widget_muted">#8B94A3</color>
+    <color name="hutb_widget_primary">#5EB5F7</color>
+    <color name="hutb_widget_on_primary">#08253E</color>
+    <color name="hutb_widget_pill_bg">#1A2D42</color>
+    <color name="hutb_widget_pill_fg">#C2E3FD</color>
+    <color name="hutb_widget_bar">#5EB5F7</color>
+</resources>

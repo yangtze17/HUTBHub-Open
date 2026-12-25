@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="hutb_widget_bg">#FFFFFF</color>
+    <color name="hutb_widget_bg_alt">#F1F3F4</color>
+    <color name="hutb_widget_ink">#1F1F1F</color>
+    <color name="hutb_widget_muted">#5F6368</color>
+    <color name="hutb_widget_primary">#2481CC</color>
+    <color name="hutb_widget_on_primary">#FFFFFF</color>
+    <color name="hutb_widget_pill_bg">#E6F2FC</color>
+    <color name="hutb_widget_pill_fg">#1966A3</color>
+    <color name="hutb_widget_bar">#2481CC</color>
+    <string name="hutb_widget_schedule_label">湖工商Hub Open · 课表</string>
+    <string name="hutb_widget_schedule_desc">查看当前与下一节课程，拉大可浏览今日课表</string>
+</resources>

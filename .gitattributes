@@ -1,0 +1,27 @@
+# 统一换行符：仓库与工作区一律 LF，避免 Windows 下刷「LF will be replaced by CRLF」噪音
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.sh text eol=lf
+
+# 二进制资源：禁止换行转换与文本 diff
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.apk binary
+*.aab binary
+*.jks binary
+*.keystore binary
+*.jar binary
+
+# 源码与文档语言统计
+*.ts text
+*.tsx text
+*.js text
+*.cjs text
+*.mjs text
+*.json text
+*.md text
+*.sql text

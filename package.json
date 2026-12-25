@@ -1,0 +1,52 @@
+{
+  "name": "hutbhub-open",
+  "version": "1.0.0",
+  "main": "src/entry.ts",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "dependencies": {
+    "@babel/core": "7.29.7",
+    "@expo/log-box": "56.0.14",
+    "@expo/metro-runtime": "56.0.21",
+    "@react-native/metro-config": "0.87.1",
+    "@types/react": "19.2.18",
+    "expo": "56.0.22",
+    "expo-asset": "56.0.24",
+    "expo-clipboard": "56.0.4",
+    "expo-constants": "56.0.26",
+    "expo-file-system": "56.0.11",
+    "expo-font": "56.0.7",
+    "expo-image": "56.0.13",
+    "expo-linking": "56.0.18",
+    "expo-modules-core": "56.0.26",
+    "expo-modules-jsi": "56.0.13",
+    "expo-router": "56.2.21",
+    "expo-splash-screen": "56.0.15",
+    "expo-sqlite": "56.0.6",
+    "expo-status-bar": "56.0.4",
+    "expo-system-ui": "56.0.5",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "react-native": "0.85.3",
+    "react-native-gesture-handler": "2.31.2",
+    "react-native-safe-area-context": "5.7.0",
+    "react-native-screens": "4.25.2",
+    "react-native-svg": "15.15.4",
+    "react-native-web": "0.21.2",
+    "react-native-webview": "13.16.1",
+    "typescript": "6.0.3"
+  },
+  "scripts": {
+    "start": "expo start",
+    "dev": "pnpm exec tsc --noEmit && EXPO_OFFLINE=1 EXPO_UNSTABLE_HEADLESS=1 pnpm exec expo start --web --port 3015",
+    "typecheck": "pnpm exec tsc --noEmit",
+    "test:schedule": "node tmp/test_real_device_schedule.mjs && node tmp/test_extract_js.mjs && node tmp/test_extract_js_edgecases.mjs && node tmp/test_schedule_html.mjs && node tmp/test_parseweeks.mjs && node tmp/test_course_store.cjs",
+    "test:open": "node tmp/test_open_features.cjs && node tmp/test_open_compliance.cjs",
+    "test": "pnpm run test:schedule && pnpm run test:open && pnpm run typecheck",
+    "export": "pnpm exec tsc --noEmit && pnpm exec expo export --platform android --output-dir dist"
+  },
+  "devDependencies": {
+    "@expo/config-plugins": "56.0.17",
+    "linkedom": "^0.18.15"
+  }
+}
