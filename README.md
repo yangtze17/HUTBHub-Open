@@ -62,6 +62,7 @@ cd android && ./gradlew :app:assembleRelease    # 编译 Release APK
 
 - **[Inonvation/JUWPHub](https://github.com/Inonvation/JUWPHub)**（GPL-3.0）— 整体校园 Hub 架构理念、强智教务课表 DOM 提取口径、课表调课/撤销交互、桌面小组件与百宝箱设计参考
 - **[newo-ether/Agora](https://github.com/newo-ether/Agora)**（GPL-3.0）— 内置原生 Jetpack Compose 多模型 AI 对话引擎与本地知识/公式渲染核心源码来源
+- **[TelegramMessenger/Telegram-Android](https://github.com/TelegramMessenger/Telegram-Android)** — 感谢其开源代码为本项目的丝滑极速响应、120fps 原生弹层动效、双向圆形明暗主题切换与轻盈灵动 UI 视觉提供了重要参考
 - **[Glasmio](https://github.com/M4rc0sx/Glasmio)** & **[Kyant0/backdrop](https://github.com/Kyant0/backdrop)** — Android 实时液态玻璃光学折射与纯净 Bento 画布视觉灵感参考
 - **腾讯 WorkBuddy** — 感谢提供的免费积分支持
 - **阿里云** — 感谢提供的免费额度支持
