@@ -32,7 +32,8 @@
 
 ## 📥 下载与安装
 
-- 在本仓库的 **Releases** 中下载独立安装包（`HUTBHub-Open-v1.0.0-arm64.apk`，Android 7.0 及以上可用，独立包名 `com.meoo.hutbhub.open`）。
+- **国内高速下载源（蒲公英）**：[https://www.pgyer.com/hugongshanghubopen](https://www.pgyer.com/hugongshanghubopen)
+- **GitHub Releases**：在本仓库的 [Releases](https://github.com/yangtze17/HUTBHub-Open/releases) 中下载独立安装包（`HUTBHub-Open-v1.0.0-arm64.apk`，Android 7.0 及以上可用，独立包名 `com.meoo.hutbhub.open`）。
 - 或按下方说明自行编译。
 
 ## 🔒 数据、隐私与合规说明
