@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Image, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
-import { font, radius, shadow, spacing, type ThemeColors } from '@/theme';
+import { font, radius, spacing, type ThemeColors } from '@/theme';
 import { useTheme } from '@/providers/ThemeProvider';
 import { CAMPUS_LABEL, SCHOOL } from '@/config/school';
 import {
@@ -38,8 +38,8 @@ export default function TodayScreen() {
   const data = useAcademicData();
   const { start, progress } = useImport();
   const now = useNow();
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
+  const { colors, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
 
   const [pinnedItems, setPinnedItems] = useState<HomePinKey[]>([...DEFAULT_HOME_PINS]);
   const [unpinTarget, setUnpinTarget] = useState<HomePinKey | null>(null);
@@ -152,7 +152,7 @@ export default function TodayScreen() {
               accessibilityLabel="查看本周课表"
               style={styles.weekBadgeShadow}
             >
-              <LiquidGlass variant="button" backdrop="ambient" cornerRadius={999} style={styles.weekBadge}>
+              <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={999} style={styles.weekBadge}>
                 <Text style={styles.weekValue}>{week > 0 ? `第 ${week} 周` : '周次'}</Text>
               </LiquidGlass>
             </SpringPressable>
@@ -257,6 +257,7 @@ export default function TodayScreen() {
                 icon="calendar"
                 label="周课表"
                 subtitle={week > 0 ? `第 ${week} 周全景` : '查看全周安排'}
+                tintBg={colors.primarySoft}
                 tintFg={colors.primary}
                 onPress={() => router.push('/schedule')}
               />
@@ -270,6 +271,7 @@ export default function TodayScreen() {
                     icon={meta.icon}
                     label={meta.homeLabel}
                     subtitle={subtitleOfPin(key)}
+                    tintBg={t.bg}
                     tintFg={t.fg}
                     onPress={() => router.push(meta.href)}
                     onLongPress={() => promptUnpin(key)}
@@ -316,6 +318,7 @@ function QuickTile({
   icon,
   label,
   subtitle,
+  tintBg,
   tintFg,
   onPress,
   onLongPress,
@@ -323,12 +326,13 @@ function QuickTile({
   icon: string;
   label: string;
   subtitle?: string;
+  tintBg?: string;
   tintFg: string;
   onPress: () => void;
   onLongPress?: () => void;
 }) {
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
+  const { colors, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
   return (
     <View style={styles.quickCell}>
       <SpringPressable
@@ -336,10 +340,12 @@ function QuickTile({
         onLongPress={onLongPress}
         scaleTo={0.95}
         accessibilityLabel={label}
-        style={[styles.quickTile, !isDark && shadow.card]}
+        style={styles.quickTile}
       >
         <View style={styles.quickTopRow}>
-          <Icon name={icon} size={26} color={tintFg} strokeWidth={1.85} />
+          <View style={[styles.quickIconBadge, { backgroundColor: tintBg ?? colors.primarySoft }]}>
+            <Icon name={icon} size={21} color={tintFg} strokeWidth={2} />
+          </View>
         </View>
         <View style={styles.quickTextBlock}>
           <Text style={styles.quickLabel} numberOfLines={1}>
@@ -356,7 +362,7 @@ function QuickTile({
   );
 }
 
-const makeStyles = (colors: ThemeColors, isDark: boolean) =>
+const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
   StyleSheet.create({
     root: { flex: 1, backgroundColor: 'transparent' },
     flex1: { flex: 1 },
@@ -451,11 +457,25 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
     unpinCancel: { paddingVertical: 6, paddingHorizontal: 18 },
     unpinCancelText: { fontSize: 13.5, fontWeight: '600', color: colors.muted },
     quickTile: {
-      minHeight: 122,
+      minHeight: 120,
       justifyContent: 'space-between',
-      padding: spacing.lg + 2,
-      borderRadius: 26,
+      padding: spacing.lg,
+      borderRadius: isTelegram ? 16 : 24,
       backgroundColor: colors.surface,
+      overflow: 'hidden',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: isTelegram
+        ? colors.line
+        : isDark
+          ? 'rgba(255, 255, 255, 0.08)'
+          : 'rgba(15, 23, 42, 0.06)',
+    },
+    quickIconBadge: {
+      width: 38,
+      height: 38,
+      borderRadius: isTelegram ? 11 : 13,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
     quickTopRow: {
       flexDirection: 'row',

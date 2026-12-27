@@ -1,0 +1,182 @@
+package com.newoether.agora.viewmodel
+
+import com.newoether.agora.api.ProviderConfig
+import com.newoether.agora.api.ToolDefinition
+import com.newoether.agora.api.util.ContextTokenEstimator
+import com.newoether.agora.api.util.projectGenerationStatusesForApi
+import com.newoether.agora.data.local.MessageEntity
+import com.newoether.agora.data.repository.ConversationRepository
+import com.newoether.agora.model.ChatMessage
+import com.newoether.agora.model.MessageStatus
+import com.newoether.agora.util.Constants
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+internal data class GenerationApiPathRequest(
+    val parentId: String?,
+    val conversationId: String,
+    val config: GenerationConfig,
+    val context: GenerationContext,
+    val loadedMessages: List<MessageEntity>? = null,
+)
+
+internal data class GenerationApiPath(
+    val messages: List<ChatMessage>,
+    val providerConfig: ProviderConfig,
+)
+
+internal fun interface GenerationToolDefinitionSource {
+    fun definitions(context: GenerationContext): List<ToolDefinition>
+
+    /**
+     * Low Context Mode pays only for the two surfaces its composer still exposes: shell_list,
+     * shell_exec and file_view_image behind the shell switch, web_search and web_fetch behind the
+     * web-search switch. Every other tool family is dropped before pricing, dispatch and
+     * authorization, and the kept schemas use compact descriptions so the small window stays
+     * affordable.
+     */
+    fun minimalDefinitions(context: GenerationContext): List<ToolDefinition> =
+        definitions(context)
+}
+
+/**
+ * Builds one immutable Provider request path from durable Room state.
+ *
+ * [loadedMessages] remains an explicit test/import seam. Production requests load only the
+ * canonical selected path and never materialize off-path message payloads.
+ */
+internal class GenerationApiPathBuilder(
+    private val conversations: ConversationRepository,
+    private val generationErrorFormatter: (String) -> String,
+    appContext: android.content.Context? = null,
+    private val contextLoader: DurableSelectedContextLoader =
+        DurableSelectedContextLoader(conversations, generationErrorFormatter, appContext = appContext),
+    private val toolDefinitions: GenerationToolDefinitionSource,
+) {
+    /** The only path that may append a plan change. Tool continuations replay that input. */
+    suspend fun buildInitial(runId: String, pass: Int, request: GenerationApiPathRequest): GenerationApiPath {
+        val path = build(request)
+        val messages = request.context.reconcileInputPlan(path.messages, runId) { id, snapshot ->
+            conversations.recordInputPlan(request.conversationId, runId, pass, id, snapshot)
+        }
+        return if (messages === path.messages) path else path.copy(messages = messages)
+    }
+
+    suspend fun build(request: GenerationApiPathRequest): GenerationApiPath =
+        withContext(Dispatchers.Default) {
+            val config = request.config
+            val definitions = if (config.lowContextModeEnabled) {
+                toolDefinitions.minimalDefinitions(request.context)
+            } else {
+                toolDefinitions.definitions(request.context)
+            }
+            val includeAssistantReasoning = config.includesAssistantReasoning { definitions.isNotEmpty() }
+            val fixedTokenCost = if (config.requestResolver == null) {
+                ContextTokenEstimator.forModel(
+                    config.modelId, com.newoether.agora.api.LocalModelRuntime::exactTokenCountOrNull,
+                ).estimateFixed(
+                    systemPrompt = config.effectiveSystemPrompt,
+                    tools = definitions,
+                    // The API-only invocation is materialized as a message of the path below,
+                    // so counting it here would bill it twice and shrink the history budget.
+                    initialUserPrompt = null,
+                    codeExecutionEnabled = config.codeExecutionEnabled,
+                    googleSearchEnabled = config.googleSearchEnabled,
+                    openAiWebSearchEnabled = config.openAiWebSearchEnabled,
+                )
+            } else {
+                0
+            }
+            val providerTokenBudget = if (config.requestResolver == null) {
+                (config.maxContextWindow - fixedTokenCost).coerceAtLeast(1)
+            } else {
+                config.maxContextWindow
+            }
+            val currentPath = request.loadedMessages?.let { loaded ->
+                projectLoadedSnapshot(
+                    parentId = request.parentId,
+                    loadedMessages = loaded,
+                    includeStoredTranscriptions =
+                        request.context.imageTranscriptionEnabled,
+                )
+            } ?: contextLoader.load(
+                DurableSelectedContextRequest(
+                    conversationId = request.conversationId,
+                    anchorMessageId = request.parentId,
+                    includeStoredTranscriptions =
+                        request.context.imageTranscriptionEnabled,
+                ),
+            ).messages
+
+            GenerationApiPath(
+                messages = request.context.withCompactPlan(currentPath),
+                providerConfig = ProviderConfig(
+                    apiKey = config.apiKey,
+                    modelId = config.modelId,
+                    // Successful stored descriptions have already removed their own image range.
+                    // Undescribed images remain part of dispatch and context accounting.
+                    includeImages = true,
+                    includeAssistantReasoning = includeAssistantReasoning,
+                    replayReasoningInHistory = config.replayReasoningInHistory,
+                    systemPrompt = config.effectiveSystemPrompt,
+                    maxContextWindow = providerTokenBudget,
+                    codeExecutionEnabled = config.codeExecutionEnabled,
+                    googleSearchEnabled = config.googleSearchEnabled,
+                    thinkingEnabled = config.thinkingEnabled,
+                    thinkingLevel = config.thinkingLevel,
+                    thinkingBudgetEnabled = config.thinkingBudgetEnabled,
+                    thinkingBudgetTokens = config.thinkingBudgetTokens,
+                    openAiServiceTier = config.openAiServiceTier,
+                    responsesApiEnabled = config.responsesApiEnabled,
+                    anthropicCacheEnabled = config.anthropicCacheEnabled,
+                    anthropicCacheTtl = config.anthropicCacheTtl,
+                    openAiWebSearchEnabled = config.openAiWebSearchEnabled,
+                    baseUrl = config.baseUrl,
+                    tools = definitions,
+                    userPrepend = config.userPrepend,
+                    userPostpend = config.userPostpend,
+                    temperature = config.temperature,
+                    maxTokens = config.maxTokens,
+                    topP = config.topP,
+                    frequencyPenalty = config.frequencyPenalty,
+                    presencePenalty = config.presencePenalty,
+                    promptCacheKey = request.conversationId.takeIf {
+                        config.promptCacheKeyEnabled
+                    },
+                    sessionId = request.conversationId.takeIf {
+                        config.providerName == Constants.PROVIDER_OPENCODE_GO ||
+                            config.providerName == Constants.PROVIDER_OPENCODE_ACCOUNT ||
+                            config.providerName == Constants.PROVIDER_CHATGPT
+                    },
+                    requestResolver = config.requestResolver,
+                ),
+            )
+        }
+
+    private fun projectLoadedSnapshot(
+        parentId: String?,
+        loadedMessages: List<MessageEntity>,
+        includeStoredTranscriptions: Boolean,
+    ): List<ChatMessage> {
+        val messagesById = loadedMessages.associateBy(MessageEntity::id)
+        val pathEntities = mutableListOf<MessageEntity>()
+        val visited = mutableSetOf<String>()
+        var currentId = parentId
+        while (currentId != null) {
+            check(visited.add(currentId)) { "Provider context ancestry contains a cycle" }
+            val message = messagesById[currentId] ?: break
+            pathEntities.add(0, message)
+            if (
+                message.id.startsWith(Constants.COMPACT_MSG_PREFIX) &&
+                message.status == MessageStatus.SUCCESS
+            ) break
+            currentId = message.parentId
+        }
+        return projectProviderMessages(
+            entities = ApiPathAssembler.assemble(pathEntities, loadedMessages),
+            includeStoredTranscriptions = includeStoredTranscriptions,
+        ).let { messages ->
+            projectGenerationStatusesForApi(messages, generationErrorFormatter)
+        }
+    }
+}

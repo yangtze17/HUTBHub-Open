@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
-const SKIP_DIRS = new Set(['node_modules', '.git', '.expo', 'android', 'ios', 'dist']);
+const SKIP_DIRS = new Set(['node_modules', '.git', '.expo', 'android', 'ios', 'dist', 'build', '.gradle', '.kotlin', '.cxx']);
 
 function walkFiles(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -31,6 +31,8 @@ const FORBIDDEN_FILE_PATTERNS = [
   /Express(Pdd|Taobao|Jd|Sf|Ryll|Activities|Manager|Store|Models|BarcodeHelper)\.kt$/i,
   /QrScannerActivity\.kt$/i,
   /HutbTileServices\.kt$/i,
+  /WaterWidgetController\.kt$/i,
+  /widget_(water|ilife|qiekj)/i,
   /android-compose/i,
   /supabase/i,
 ];
@@ -44,6 +46,8 @@ const FORBIDDEN_CONTENT_PATTERNS = [
   { name: '校徽资源引用', re: /school-badge\.png/i },
   { name: '开发者本机绝对路径或微信号目录', re: /[CD]:\\Users\\Admin|wxid_/i },
   { name: '内部逆向/反编译日志痕迹', re: /shuiting_rea|WaterWidget-v5\.5\.0|StartStatusAct\.java/i },
+  { name: '私有完整版包名残留', re: /com\.meoo\.hutbhub(?!\.open)\b/ },
+  { name: '疑似硬编码外部 AI API 密钥', re: /\bsk-[A-Za-z0-9]{24,}\b|\bAIza[0-9A-Za-z_-]{30,}\b/ },
 ];
 
 test('开源版目录树不存在任何违禁文件、闭源脚本、校徽或内部日志', () => {
@@ -70,7 +74,7 @@ test('开源版全部源码与配置不含第三方私有密钥、逆向协议�
   for (const full of files) {
     const rel = path.relative(ROOT, full);
     if (rel === selfRel) continue;
-    if (/\.(png|jpg|jpeg|webp|ico|jar|keystore|apk|pdf|zip)$/i.test(rel)) continue;
+    if (/\.(png|jpg|jpeg|webp|ico|jar|keystore|apk|pdf|zip|ttf|otf|mp4|so|tiktoken|bin)$/i.test(rel)) continue;
     const text = fs.readFileSync(full, 'utf8');
     for (const { name, re } of FORBIDDEN_CONTENT_PATTERNS) {
       if (re.test(text)) {

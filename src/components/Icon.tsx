@@ -183,6 +183,16 @@ const ICONS: Record<string, Shape[]> = {
     { t: 'p', d: 'M8 20 L4 16 L8 12' },
     { t: 'l', x1: 20, y1: 16, x2: 4, y2: 16 },
   ],
+  send: [
+    { t: 'p', d: 'M21 4 L3 11.2 L10.2 13.8 L13.8 21 L21 4 Z' },
+    { t: 'l', x1: 21, y1: 4, x2: 10.2, y2: 13.8 },
+  ],
+  sliders: [
+    { t: 'l', x1: 4, y1: 7, x2: 20, y2: 7 },
+    { t: 'c', cx: 9, cy: 7, r: 2.2 },
+    { t: 'l', x1: 4, y1: 17, x2: 20, y2: 17 },
+    { t: 'c', cx: 15, cy: 17, r: 2.2 },
+  ],
 };
 
 export type IconName = keyof typeof ICONS;

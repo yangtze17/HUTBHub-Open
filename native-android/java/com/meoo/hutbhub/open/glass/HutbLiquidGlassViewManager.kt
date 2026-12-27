@@ -29,6 +29,16 @@ class HutbLiquidGlassViewManager : ViewGroupManager<HutbLiquidGlassView>() {
     view.setBackdropId(backdrop)
   }
 
+  @ReactProp(name = "engineStyle")
+  fun setEngineStyle(view: HutbLiquidGlassView, engineStyle: String?) {
+    view.setEngineStyle(engineStyle)
+  }
+
+  @ReactProp(name = "interactive", defaultBoolean = false)
+  fun setInteractive(view: HutbLiquidGlassView, interactive: Boolean) {
+    view.setInteractive(interactive)
+  }
+
   @ReactProp(name = "isDark", defaultBoolean = false)
   fun setIsDark(view: HutbLiquidGlassView, isDark: Boolean) {
     view.setDarkMode(isDark)
@@ -92,6 +102,16 @@ class HutbLiquidGlassViewManager : ViewGroupManager<HutbLiquidGlassView>() {
   @ReactProp(name = "tintOpacity", defaultFloat = -1f)
   fun setTintOpacity(view: HutbLiquidGlassView, value: Float) {
     view.setTintOpacity(value)
+  }
+
+  @ReactProp(name = "translucency", defaultFloat = -1f)
+  fun setTranslucency(view: HutbLiquidGlassView, value: Float) {
+    view.setTranslucency(value)
+  }
+
+  @ReactProp(name = "frost", defaultFloat = -1f)
+  fun setFrost(view: HutbLiquidGlassView, value: Float) {
+    view.setFrost(value)
   }
 
   @ReactProp(name = "fallbackCanvasBg")

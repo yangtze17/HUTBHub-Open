@@ -67,9 +67,9 @@ export function SpringPressable({
   const pressIn = () => {
     Animated.spring(scale, {
       toValue: scaleTo,
-      stiffness: 460,
-      damping: 24,
-      mass: 0.7,
+      stiffness: 540,
+      damping: 26,
+      mass: 0.58,
       useNativeDriver: true,
     }).start();
   };
@@ -77,9 +77,9 @@ export function SpringPressable({
   const pressOut = () => {
     Animated.spring(scale, {
       toValue: 1,
-      stiffness: 320,
-      damping: 14,
-      mass: 0.8,
+      stiffness: 380,
+      damping: 17,
+      mass: 0.68,
       useNativeDriver: true,
     }).start();
   };
@@ -214,7 +214,7 @@ export function SpringModal({
   children: React.ReactNode;
   cardStyle?: StyleProp<ViewStyle>;
 }) {
-  const { isDark } = useTheme();
+  const { colors, isDark, isTelegram } = useTheme();
   const insets = useSafeAreaInsets();
   const { height: winHeight } = useWindowDimensions();
   const portal = useOverlayPortal();
@@ -223,13 +223,15 @@ export function SpringModal({
   const [mounted, setMounted] = useState(visible);
   const [animating, setAnimating] = useState(false);
   const backdrop = useRef(new Animated.Value(0)).current;
-  const cardAlpha = useRef(new Animated.Value(0)).current;
-  const scale = useRef(new Animated.Value(0.94)).current;
-  const translateY = useRef(new Animated.Value(16)).current;
+  const cardAlpha = useRef(new Animated.Value(0.5)).current;
+  const scale = useRef(new Animated.Value(0.945)).current;
+  const translateY = useRef(new Animated.Value(22)).current;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
+    const enterCurve = Easing.bezier(0.23, 1, 0.32, 1);
+    const exitCurve = Easing.bezier(0.4, 0, 1, 1);
     if (visible) {
       setMounted(true);
       setAnimating(true);
@@ -238,35 +240,33 @@ export function SpringModal({
       scale.stopAnimation();
       translateY.stopAnimation();
       backdrop.setValue(0);
-      cardAlpha.setValue(0);
-      scale.setValue(0.94);
-      translateY.setValue(16);
+      cardAlpha.setValue(0.5);
+      scale.setValue(0.945);
+      translateY.setValue(22);
       const id = requestAnimationFrame(() => {
         Animated.parallel([
           Animated.timing(backdrop, {
             toValue: 1,
-            duration: 180,
+            duration: 200,
             easing: Easing.out(Easing.cubic),
             useNativeDriver: true,
           }),
           Animated.timing(cardAlpha, {
             toValue: 1,
-            duration: 130,
+            duration: 100,
             easing: Easing.out(Easing.quad),
             useNativeDriver: true,
           }),
-          Animated.spring(scale, {
+          Animated.timing(scale, {
             toValue: 1,
-            stiffness: 400,
-            damping: 28,
-            mass: 0.78,
+            duration: 245,
+            easing: enterCurve,
             useNativeDriver: true,
           }),
-          Animated.spring(translateY, {
+          Animated.timing(translateY, {
             toValue: 0,
-            stiffness: 380,
-            damping: 28,
-            mass: 0.8,
+            duration: 245,
+            easing: enterCurve,
             useNativeDriver: true,
           }),
         ]).start(({ finished }) => {
@@ -285,26 +285,26 @@ export function SpringModal({
       Animated.parallel([
         Animated.timing(backdrop, {
           toValue: 0,
-          duration: 145,
-          easing: Easing.in(Easing.cubic),
+          duration: 150,
+          easing: exitCurve,
           useNativeDriver: true,
         }),
         Animated.timing(cardAlpha, {
           toValue: 0,
           duration: 130,
-          easing: Easing.in(Easing.quad),
+          easing: exitCurve,
           useNativeDriver: true,
         }),
         Animated.timing(scale, {
-          toValue: 0.95,
-          duration: 145,
-          easing: Easing.in(Easing.cubic),
+          toValue: 0.96,
+          duration: 150,
+          easing: exitCurve,
           useNativeDriver: true,
         }),
         Animated.timing(translateY, {
-          toValue: 12,
-          duration: 145,
-          easing: Easing.in(Easing.cubic),
+          toValue: 16,
+          duration: 150,
+          easing: exitCurve,
           useNativeDriver: true,
         }),
       ]).start(({ finished }) => {
@@ -373,9 +373,14 @@ export function SpringModal({
             styles.modalCard,
             {
               maxHeight: maxCardHeight,
-              backgroundColor: isDark ? 'rgba(28, 28, 32, 0.98)' : 'rgba(255, 255, 255, 0.99)',
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.07)',
+              borderRadius: isTelegram ? 22 : 26,
+              backgroundColor: isDark
+                ? isTelegram
+                  ? 'rgba(33, 45, 59, 0.98)'
+                  : 'rgba(28, 28, 32, 0.98)'
+                : 'rgba(255, 255, 255, 0.99)',
+              borderWidth: 1,
+              borderColor: isDark ? 'rgba(255, 255, 255, 0.13)' : colors.line,
             },
             cardStyle,
           ]}
@@ -476,7 +481,7 @@ export function TelegramHeader({
   onBack: () => void;
   right?: React.ReactNode;
 }) {
-  const { colors, isDark } = useTheme();
+  const { colors, isDark, isLiquidGlass, isTelegram } = useTheme();
   return (
     <View style={styles.tgHeader}>
       <SpringPressable
@@ -491,7 +496,7 @@ export function TelegramHeader({
           },
         ]}
       >
-        <LiquidGlass variant="button" backdrop="ambient" cornerRadius={21} style={styles.tgBackBtn}>
+        <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={21} style={styles.tgBackBtn}>
           <Icon name="chevronLeft" size={22} color={colors.ink} strokeWidth={2.1} />
         </LiquidGlass>
       </SpringPressable>
@@ -528,7 +533,7 @@ export function SlidingSegment<T extends string>({
   disabled?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
-  const { colors, isDark } = useTheme();
+  const { colors, isDark, isLiquidGlass, isTelegram } = useTheme();
   const [trackW, setTrackW] = useState(0);
   const activeIdx = Math.max(
     0,
@@ -591,8 +596,28 @@ export function SlidingSegment<T extends string>({
       style={[
         styles.track,
         {
-          backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(118, 118, 128, 0.12)',
-          borderColor: isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.65)',
+          backgroundColor: isTelegram
+            ? isDark
+              ? 'rgba(121, 196, 252, 0.08)'
+              : 'rgba(41, 138, 207, 0.08)'
+            : isLiquidGlass
+              ? isDark
+                ? 'rgba(255, 255, 255, 0.10)'
+                : 'rgba(255, 255, 255, 0.42)'
+              : isDark
+                ? 'rgba(255, 255, 255, 0.08)'
+                : 'rgba(118, 118, 128, 0.12)',
+          borderColor: isTelegram
+            ? isDark
+              ? 'rgba(121, 196, 252, 0.16)'
+              : 'rgba(41, 138, 207, 0.16)'
+            : isLiquidGlass
+              ? isDark
+                ? 'rgba(255, 255, 255, 0.22)'
+                : 'rgba(255, 255, 255, 0.86)'
+              : isDark
+                ? 'rgba(255, 255, 255, 0.10)'
+                : 'rgba(255, 255, 255, 0.65)',
           padding: pad,
         },
         style,
@@ -608,8 +633,28 @@ export function SlidingSegment<T extends string>({
               top: pad,
               bottom: pad,
               left: pad,
-              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.92)',
-              borderColor: isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.98)',
+              backgroundColor: isTelegram
+                ? isDark
+                  ? 'rgba(100, 181, 239, 0.22)'
+                  : '#FFFFFF'
+                : isLiquidGlass
+                  ? isDark
+                    ? 'rgba(255, 255, 255, 0.22)'
+                    : 'rgba(255, 255, 255, 0.86)'
+                  : isDark
+                    ? 'rgba(255, 255, 255, 0.16)'
+                    : 'rgba(255, 255, 255, 0.92)',
+              borderColor: isTelegram
+                ? isDark
+                  ? 'rgba(121, 196, 252, 0.34)'
+                  : 'rgba(41, 138, 207, 0.18)'
+                : isLiquidGlass
+                  ? isDark
+                    ? 'rgba(255, 255, 255, 0.38)'
+                    : 'rgba(255, 255, 255, 1.0)'
+                  : isDark
+                    ? 'rgba(255, 255, 255, 0.22)'
+                    : 'rgba(255, 255, 255, 0.98)',
               shadowOpacity: isDark ? 0.32 : 0.12,
               transform: [{ translateX }, { scaleX: stretch }],
             },
@@ -635,22 +680,31 @@ export function SlidingSegment<T extends string>({
             accessibilityRole="radio"
             accessibilityState={{ selected: active }}
             accessibilityLabel={opt.label}
-            style={[styles.segBtn, { minHeight: compact ? 34 : 38 }]}
+            style={[
+              styles.segBtn,
+              {
+                minHeight: compact ? 34 : 38,
+                gap: compact ? 3.5 : 5,
+                paddingHorizontal: compact ? 4 : spacing.sm,
+              },
+            ]}
           >
             {!!opt.icon && (
               <Icon
                 name={opt.icon}
-                size={compact ? 14 : 15}
+                size={compact ? 13 : 15}
                 color={active ? colors.primary : colors.muted}
                 strokeWidth={active ? 2.1 : 1.75}
               />
             )}
             <Text
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
               style={[
                 styles.segLabel,
                 {
-                  fontSize: compact ? 12 : 13,
+                  fontSize: compact ? 11.5 : 13,
                   color: active ? colors.ink : colors.muted,
                   fontWeight: active ? '700' : '500',
                 },
@@ -744,10 +798,9 @@ const styles = StyleSheet.create({
     width: '100%',
     borderRadius: 26,
     shadowColor: '#000000',
-    shadowOpacity: 0.26,
-    shadowRadius: 28,
-    shadowOffset: { width: 0, height: 12 },
-    elevation: 18,
+    shadowOpacity: 0.24,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: 10 },
   },
   modalCard: {
     width: '100%',

@@ -269,4 +269,86 @@ test('莫兰迪配色、纯净只读课程详情、二次确认与原生液态�
 
   const reveal = readText('native-android/java/com/meoo/hutbhub/open/glass/ThemeRevealOverlay.kt');
   assert.match(reveal, /fun isAnimating\(\): Boolean/);
+  assert.match(reveal, /SOFT_EDGE = 0\.4f/);
+  assert.match(reveal, /hutb_open_boot_prefs/);
+  assert.match(reveal, /drawMorphingOrbOverlay/);
+});
+
+test('嵌入式 HUTB AI（基于 GPL-3.0 Agora）、三套风格、8 色色盘、玻璃滑块与原生 120fps 详情弹层完整', () => {
+  // 1. Embedded HUTB AI wiring & GPL-3.0 attribution
+  assert.equal(fs.existsSync(path.join(ROOT, 'native-android/agora-embedded/app/build.gradle.kts')), true);
+  const cloneKt = readText(
+    'native-android/agora-embedded/app/src/main/java/com/newoether/agora/data/MessageAttachmentCloneSession.kt',
+  );
+  assert.match(cloneKt, /com\.meoo\.hutbhub\.open\.agora\.fileprovider/);
+  assert.doesNotMatch(cloneKt, /com\.meoo\.hutbhub\.agora\.fileprovider/);
+
+  const tabsLayout = readText('src/app/(tabs)/_layout.tsx');
+  assert.match(tabsLayout, /<Tabs\.Screen name="ai"/);
+  assert.match(tabsLayout, /lazy:\s*false/);
+  assert.match(tabsLayout, /freezeOnBlur:\s*true/);
+
+  const tabBar = readText('src/components/BouncyTabBar.tsx');
+  assert.match(tabBar, /name: 'ai'/);
+  assert.match(tabBar, /openNativeAgora\(\)/);
+  assert.match(tabBar, /variant="lens"/);
+  assert.match(tabBar, /FLOATING_TAB_CLEARANCE = 114/);
+
+  const drawer = readText('src/providers/DrawerProvider.tsx');
+  assert.match(drawer, /label="AI 对话"/);
+  assert.match(drawer, /openNativeAgora\(\)/);
+  assert.match(drawer, /<UiStyleControl compact \/>/);
+  assert.match(drawer, /<ThemeAccentControl compact \/>/);
+  assert.match(drawer, /<GlassTuningControl compact \/>/);
+
+  for (const rel of ['src/app/(tabs)/ai.tsx', 'src/app/(tabs)/profile.tsx', 'README.md']) {
+    assert.match(readText(rel), /https:\/\/github\.com\/newo-ether\/Agora/);
+  }
+
+  const plugin = readText('plugins/withHutbNative.js');
+  assert.match(plugin, /includeBuild\("agora-embedded\/build-logic"\)/);
+  assert.match(plugin, /implementation\(project\(':agora-app'\)\)/);
+  assert.match(plugin, /class MainApplication : AgoraApplication\(\), ReactApplication/);
+  assert.match(plugin, /minSdkVersion 26/);
+  assert.match(plugin, /-keep class com\.newoether\.agora\.MainActivity/);
+
+  // 2. 3 UI styles + 8 accent themes + 轻盈灵动 / 晴空蓝
+  assert.equal(theme.TELEGRAM_ACCENT_PRESETS.length, 8);
+  assert.equal(theme.shadow.card.elevation, 0);
+  const emeraldLight = theme.paletteForTheme('light', 'telegram', 'emerald');
+  assert.equal(emeraldLight.primary, '#239853');
+
+  const tp = readText('src/providers/ThemeProvider.tsx');
+  assert.match(tp, /label: '轻盈灵动'/);
+  assert.match(tp, /REVEAL_DURATION_MS = 450/);
+  assert.doesNotMatch(tp, /Appearance\.setColorScheme\(/);
+
+  const themeSrc = readText('src/theme.ts');
+  assert.match(themeSrc, /label: '晴空蓝'/);
+  assert.doesNotMatch(themeSrc, /电报蓝/);
+
+  const profile = readText('src/app/(tabs)/profile.tsx');
+  assert.match(profile, /<UiStyleControl/);
+  assert.match(profile, /<ThemeAccentControl/);
+  assert.match(profile, /<GlassTuningControl/);
+  assert.match(profile, /已切换为轻盈灵动风格/);
+  assert.doesNotMatch(profile, /\bTelegram\b/);
+
+  // 3. Native 120fps CourseDetailOverlay + WindowInsetsControllerCompat + import progress overlay
+  const overlay = readText('native-android/java/com/meoo/hutbhub/open/glass/CourseDetailOverlay.kt');
+  assert.match(overlay, /package com\.meoo\.hutbhub\.open\.glass/);
+  assert.match(overlay, /internal object CourseDetailOverlayController/);
+  assert.match(overlay, /View\.LAYER_TYPE_HARDWARE/);
+  assert.match(overlay, /addOnPreDrawListener/);
+  assert.match(overlay, /OnBackPressedCallback/);
+
+  const nativeMod = readText('native-android/java/com/meoo/hutbhub/open/nativebridge/HutbNativeModule.kt');
+  assert.match(nativeMod, /WindowInsetsControllerCompat/);
+  assert.match(nativeMod, /fun showCourseDetail\(/);
+  assert.match(nativeMod, /fun openAgoraActivity\(/);
+  assert.match(nativeMod, /"glassTranslucency" to/);
+  assert.match(nativeMod, /"themeAccent" to/);
+
+  const imp = readText('src/app/import.tsx');
+  assert.match(imp, /ImportProgressOverlay|ImportMinimizedPill/);
 });

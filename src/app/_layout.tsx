@@ -63,6 +63,8 @@ function RootNavigator() {
                 headerShown: false,
                 contentStyle: { backgroundColor: colors.bg },
                 animation: 'ios_from_right',
+                animationDuration: 235,
+                freezeOnBlur: true,
                 gestureEnabled: true,
                 fullScreenGestureEnabled: true,
               }}

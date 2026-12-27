@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="todo_title">Список дел</string>
+    <string name="todo_progress">%1$d / %2$d</string>
+    <string name="todo_pending">Ожидает</string>
+    <string name="todo_in_progress">В работе</string>
+    <string name="todo_completed">Завершено</string>
+    <string name="remote_goal">Цель</string>
+    <string name="remote_goal_paused">Пауза</string>
+    <string name="remote_goal_blocked">Блокировка</string>
+    <string name="remote_goal_usage">Лимит использования</string>
+    <string name="remote_goal_budget">Лимит бюджета</string>
+</resources>

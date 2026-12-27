@@ -32,8 +32,15 @@ import { useImport } from '@/services/importContext';
 import { Icon } from '@/components/Icon';
 import { AmbientBackdrop, BackdropSource, LiquidGlass } from '@/components/LiquidGlass';
 import { SpringModal, SpringPressable } from '@/components/Motion';
-import { QuickThemeOrb, ThemeModeControl } from '@/components/ThemeModeControl';
+import {
+  GlassTuningControl,
+  QuickThemeOrb,
+  ThemeAccentControl,
+  ThemeModeControl,
+  UiStyleControl,
+} from '@/components/ThemeModeControl';
 import { hapticLongPress, hapticSuccess, hapticTick } from '@/services/haptics';
+import { openNativeAgora } from '@/services/nativeBridge';
 
 const BRAND_MARK = require('../../assets/brand-mark.png');
 
@@ -67,7 +74,7 @@ export function DrawerMenuButton() {
       accessibilityLabel="打开侧边栏导航"
       style={styles.menuBtnShadow}
     >
-      <LiquidGlass variant="button" backdrop="ambient" cornerRadius={21} style={styles.menuBtn}>
+      <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={21} style={styles.menuBtn}>
         <Icon name="menu" size={21} color={colors.ink} strokeWidth={1.95} />
       </LiquidGlass>
     </SpringPressable>
@@ -87,7 +94,7 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const data = useAcademicData();
   const { start, progress } = useImport();
-  const { colors, isDark } = useTheme();
+  const { colors, isDark, isTelegram, glassEnabled, glassTranslucency, glassFrost } = useTheme();
   const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
 
   const screenWidth = Dimensions.get('window').width;
@@ -98,6 +105,7 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
   const anim = useRef(new Animated.Value(0)).current;
   const [pinnedItems, setPinnedItems] = useState<HomePinKey[]>([...DEFAULT_HOME_PINS]);
   const [pinModalKey, setPinModalKey] = useState<HomePinKey | null>(null);
+  const [showGlassTuning, setShowGlassTuning] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -194,7 +202,7 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
   );
 
   const navigateTab = useCallback(
-    (href: '/' | '/schedule' | '/life' | '/profile') => {
+    (href: '/' | '/schedule' | '/ai' | '/life' | '/profile') => {
       close();
       router.replace(href);
     },
@@ -233,11 +241,13 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
       ? '/'
       : pathname.startsWith('/schedule')
         ? '/schedule'
-        : pathname.startsWith('/life')
-          ? '/life'
-          : pathname.startsWith('/profile')
-            ? '/profile'
-            : '';
+        : pathname.startsWith('/ai')
+          ? '/ai'
+          : pathname.startsWith('/life')
+            ? '/life'
+            : pathname.startsWith('/profile')
+              ? '/profile'
+              : '';
 
   const tintOf = useCallback(
     (tint: HomePinTint): { bg: string; fg: string } => {
@@ -301,7 +311,7 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
           <LiquidGlass
             variant="drawer"
             backdrop="main"
-            cornerRadius={30}
+            cornerRadius={isTelegram ? 22 : 30}
             style={[
               styles.drawerPanel,
               {
@@ -364,6 +374,19 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
                 onPress={() => navigateTab('/schedule')}
               />
               <DrawerRow
+                icon="spark"
+                label="AI 对话"
+                tintBg={colors.primarySoft}
+                tintFg={colors.primary}
+                active={activeNav === '/ai'}
+                onPress={() => {
+                  close();
+                  void openNativeAgora().then((ok) => {
+                    if (!ok) router.replace('/ai');
+                  });
+                }}
+              />
+              <DrawerRow
                 icon="globe"
                 label="生活"
                 tintBg={colors.goldSoft}
@@ -418,6 +441,43 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
 
           <View style={styles.footerActions}>
             <ThemeModeControl compact />
+            <UiStyleControl compact />
+            <ThemeAccentControl compact />
+            {glassEnabled && (
+              <View style={styles.glassTuneWrap}>
+                <SpringPressable
+                  onPress={() => {
+                    hapticTick();
+                    setShowGlassTuning((prev) => !prev);
+                  }}
+                  scaleTo={0.96}
+                  accessibilityRole="button"
+                  accessibilityLabel="调节液态玻璃通透度与磨砂度"
+                  style={styles.glassTuneToggle}
+                >
+                  <View style={styles.glassTuneLeft}>
+                    <Icon name="sliders" size={14} color={colors.primary} strokeWidth={2} />
+                    <Text style={styles.glassTuneTitle}>玻璃调节</Text>
+                  </View>
+                  <View style={styles.glassTuneRight}>
+                    <Text style={styles.glassTuneMeta}>
+                      通透 {glassTranslucency}% · 磨砂 {glassFrost}%
+                    </Text>
+                    <Icon
+                      name={showGlassTuning ? 'chevronUp' : 'chevronDown'}
+                      size={14}
+                      color={colors.drawerMuted}
+                      strokeWidth={2}
+                    />
+                  </View>
+                </SpringPressable>
+                {showGlassTuning && (
+                  <View style={styles.glassTuneBody}>
+                    <GlassTuningControl compact />
+                  </View>
+                )}
+              </View>
+            )}
             <View style={styles.importRow}>
               <SpringPressable
                 disabled={progress.active}
@@ -721,6 +781,46 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
     footerActions: {
       gap: spacing.sm + 2,
       paddingTop: spacing.sm + 4,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.drawerLine,
+    },
+    glassTuneWrap: {
+      borderRadius: 14,
+      backgroundColor: colors.drawerSurface,
+      overflow: 'hidden',
+    },
+    glassTuneToggle: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: spacing.sm + 2,
+      paddingVertical: 8,
+    },
+    glassTuneLeft: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    glassTuneTitle: {
+      fontSize: 12.5,
+      fontWeight: '600',
+      color: colors.drawerInk,
+    },
+    glassTuneRight: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+    },
+    glassTuneMeta: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: colors.drawerMuted,
+      fontVariant: ['tabular-nums'],
+    },
+    glassTuneBody: {
+      paddingHorizontal: spacing.sm + 2,
+      paddingBottom: spacing.sm + 2,
+      paddingTop: 2,
       borderTopWidth: StyleSheet.hairlineWidth,
       borderColor: colors.drawerLine,
     },

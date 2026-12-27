@@ -1,0 +1,174 @@
+package com.newoether.agora.remote
+
+import com.newoether.agora.model.ChatMessage
+import com.newoether.agora.model.MessageSegment
+import com.newoether.agora.model.Participant
+import com.newoether.agora.model.ToolExecutionStates
+import com.newoether.agora.model.MessageStatus
+import com.newoether.agora.model.MessageSource
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+
+internal fun RemoteSession.displayTitle(untitled: String): String = title.takeUnless { it.isBlank() || it == id } ?: untitled
+
+/** Windows extended paths are retained for native operations, but not shown as device syntax. */
+internal fun RemoteSession.displayDirectory(): String = when {
+    cwd.startsWith("\\\\?\\UNC\\", ignoreCase = true) -> "\\\\" + cwd.substring(8)
+    cwd.startsWith("\\\\?\\") && cwd.length >= 7 && cwd[4].isLetter() && cwd[5] == ':' && cwd[6] == '\\' -> cwd.substring(4)
+    else -> cwd
+}
+
+/** Native records stay in the Remote cache; only presentation groups adjacent assistant records. */
+internal fun projectRemoteMessages(messages: List<RemoteMessage>, runtime: RemoteRuntime? = null): List<ChatMessage> = buildList {
+    var index = 0
+    while (index < messages.size) {
+        val first = messages[index++]
+        require(first.role == "user" || first.role == "assistant")
+        val answerText = StringBuilder()
+        val inlineImages = mutableMapOf<String, com.newoether.agora.model.MarkdownImage>()
+        var previousAnswerId: String? = null
+        val userImages = mutableListOf<String>()
+        var userText = first.displayText()
+        if (first.role == "user") {
+            inlineImages.putAll(first.inlineImages)
+            val nativeId = first.nativeId ?: first.id
+            while (messages.getOrNull(index)?.let {
+                it.role == "user" && (it.nativeId ?: it.id) == nativeId
+            } == true) userText += messages[index++].displayText()
+        }
+        val segments = if (first.role == "assistant") buildList<MessageSegment> {
+            var current = first
+            var previousNativeId: String? = null
+            while (true) {
+                current.imageLinks.forEach { link ->
+                    inlineImages[link] = current.inlineImages[link] ?: com.newoether.agora.model.MarkdownImage()
+                }
+                val activity = current.activity
+                val segment = if (current.error) MessageSegment(type = "error", content = current.displayText()) else when (activity?.type) {
+                    null -> MessageSegment(type = "answer", content = current.displayText(),
+                        streamingTextDeltas = current.streamingTextDeltas)
+                    "thought" -> MessageSegment(type = "thought", content = current.displayText(), durationMs = activity.durationMs)
+                    "tool" -> MessageSegment(
+                        type = "tool", toolName = activity.toolName, toolArgs = activity.arguments,
+                        remoteToolSource = "filo",
+                        toolCallId = current.id,
+                        // Older Filo records omit state on atomic native imageView items.
+                        toolState = activity.state ?: ToolExecutionStates.SUCCEEDED.takeIf { !activity.imagePath.isNullOrBlank() },
+                        durationMs = activity.durationMs,
+                        toolImages = activity.images,
+                        toolResult = activity.result.takeUnless { activity.state == ToolExecutionStates.RUNNING },
+                        toolProgress = activity.result.takeIf { activity.state == ToolExecutionStates.RUNNING },
+                    )
+                    else -> error("Unsupported Remote activity")
+                }
+                val nativeId = current.nativeId ?: current.id
+                if (segment.type == "answer" && (segment.content.isNotBlank() || current.textContinues)) {
+                    if (answerText.isNotEmpty() && previousAnswerId != nativeId) answerText.append("\n\n")
+                    answerText.append(segment.content)
+                    previousAnswerId = nativeId
+                }
+                if (segment.type == "tool" || segment.content.isNotBlank() || current.textContinues) {
+                    val previous = lastOrNull()
+                    if (segment.type != "tool" && previous?.type == segment.type && previousNativeId == nativeId) {
+                        set(lastIndex, previous.copy(content = previous.content + segment.content,
+                            streamingTextDeltas = previous.streamingTextDeltas + segment.streamingTextDeltas))
+                    } else {
+                        // Different native text records remain separate paragraphs.
+                        add(if (segment.type != "tool" && previous?.type == segment.type) {
+                            segment.copy(content = "\n\n" + segment.content)
+                        } else segment)
+                    }
+                    previousNativeId = nativeId
+                }
+                val next = messages.getOrNull(index)
+                if (next?.role != "assistant" || next.turnId != first.turnId) break
+                current = next
+                index++
+            }
+        } else null
+        if (segments != null && segments.isEmpty()) continue
+        val reply = if (first.role == "user") codexQuestionReply(userText) else null
+        add(ChatMessage(
+            id = first.groupId ?: first.nativeId ?: first.id, parentId = lastOrNull()?.id,
+            attachmentMeta = first.attachmentNames.takeIf { first.role == "user" && it.isNotEmpty() }?.let { names ->
+                com.newoether.agora.model.AttachmentMeta(names.mapIndexed { slot, name ->
+                    val link = first.imageLinks.firstOrNull { it.startsWith("attachment:$slot:") }
+                    val image = first.inlineImages[link]?.attachment
+                    if (image == null) {
+                        com.newoether.agora.model.AttachmentItem(type = "file", fileName = name)
+                    } else {
+                        userImages.add(image.path)
+                        com.newoether.agora.model.AttachmentItem(
+                            type = "image", fileName = name, imageIndex = userImages.lastIndex,
+                        )
+                    }
+                })
+            },
+            images = userImages,
+            source = reply,
+            text = if (segments == null) reply?.askUserReadableText() ?: userText else answerText.toString(),
+            participant = if (first.role == "user") Participant.USER else Participant.MODEL,
+            timestamp = first.timestamp ?: 0L, modelName = "Codex", runId = first.turnId,
+            segments = segments, markdownImages = inlineImages,
+            status = if (segments?.any { it.type == "error" } == true) MessageStatus.ERROR else MessageStatus.SUCCESS,
+        ))
+    }
+    val turn = runtime?.activeTurnId?.takeIf { active ->
+        runtime.hasVisibleGeneration(messages)
+    }
+    if (turn != null) {
+        val tail = lastOrNull()
+        // A persisted terminal failure must not become a generating card from stale runtime.
+        if (tail?.runId == turn && tail.status == MessageStatus.ERROR) return@buildList
+        if (tail?.participant == Participant.MODEL && tail.runId == turn) {
+            val status = when (tail.segments?.lastOrNull()?.type) {
+                "thought" -> MessageStatus.THINKING
+                "tool" -> MessageStatus.TOOL_CALLING
+                else -> MessageStatus.SENDING
+            }
+            set(lastIndex, tail.copy(status = status, modelName = runtime.model ?: "Codex"))
+        } else {
+            // Display-only empty assistant uses the existing initial-generation indicator.
+            // Its authority is the real native active turn, not an inferred local request.
+            add(ChatMessage(id = "remote-active-$turn", parentId = tail?.id, text = "",
+                participant = Participant.MODEL, timestamp = tail?.timestamp ?: 0,
+                modelName = runtime.model ?: "Codex", runId = turn, status = MessageStatus.SENDING))
+        }
+    }
+}
+
+internal fun RemoteMessage.displayText(): String = if (textContinues) text else text.trimEnd('\r', '\n')
+
+/** Only unwrap a complete native reply. Pasted examples and malformed payloads stay readable verbatim. */
+private fun codexQuestionReply(raw: String): MessageSource? {
+    val start = "<send_user_message_question_reply>"
+    val end = "</send_user_message_question_reply>"
+    val text = raw.trim()
+    if (!text.startsWith(start) || !text.endsWith(end) || text.length > 256 * 1024) return null
+    fun JsonObject.string(key: String) = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    return try {
+        val entries = Json.parseToJsonElement(text.removePrefix(start).removeSuffix(end)) as? JsonArray ?: return null
+        if (entries.isEmpty()) return null
+        MessageSource.askUser(entries.map { element ->
+            val entry = element as? JsonObject ?: return null
+            val id = Json.parseToJsonElement(entry.string("questionItemId") ?: return null) as? JsonArray ?: return null
+            if (id.size != 3 || id[0] != JsonPrimitive("request_user_input_async") ||
+                (id[1] as? JsonPrimitive)?.takeIf { it.isString }?.content.isNullOrBlank() ||
+                (id[2] as? JsonPrimitive)?.intOrNull?.let { it >= 0 } != true) return null
+            val question = entry.string("question")?.takeIf(String::isNotBlank) ?: return null
+            val answer = if (entry["answer"] == JsonNull) null else entry.string("answer") ?: return null
+            MessageSource.AskUserItem(question, answer?.takeIf(String::isNotBlank))
+        })
+    } catch (_: SerializationException) {
+        null
+    }
+}
+
+internal fun RemoteRuntime?.hasVisibleGeneration(messages: List<RemoteMessage>): Boolean =
+    this?.isRunning == true && activeTurnId != null && (activeTurnHasUserMessage ||
+        messages.any { it.role == "user" && it.turnId == activeTurnId })

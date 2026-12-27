@@ -16,6 +16,7 @@ import { Icon } from './Icon';
 import { LiquidGlass } from './LiquidGlass';
 import { SpringPressable } from './Motion';
 import { hapticLongPress, hapticTick } from '@/services/haptics';
+import { openNativeAgora } from '@/services/nativeBridge';
 
 interface TabBarLikeProps {
   state: {
@@ -33,22 +34,24 @@ interface TabBarLikeProps {
 const VISIBLE_TABS = [
   { name: 'index', title: '今日', icon: 'home' },
   { name: 'schedule', title: '课表', icon: 'calendar' },
+  { name: 'ai', title: 'AI', icon: 'spark' },
   { name: 'life', title: '生活', icon: 'globe' },
 ] as const;
 
-export const FLOATING_TAB_CLEARANCE = 100;
+export const FLOATING_TAB_CLEARANCE = 114;
 
 /**
- * Glasmio / iOS 26 悬浮液态玻璃导航坞 + 独立快捷圆球：
- *  - 左侧悬浮胶囊采样同级 `tabContent`（实时滚动内容在玻璃下折射柔焦），内含丝滑果冻选中气泡；
- *  - 右侧独立悬浮玻璃圆球一键直达「取快递快捷入口」，长按呼出侧边栏（对齐 Glasmio Home Dock 经典双体结构）。
+ * 悬浮液态玻璃导航坞 + 独立快捷圆球：
+ *  - 左侧悬浮胶囊采样同级 `tabContent`（实时滚动内容在玻璃下折射柔焦），内含丝滑果冻选中气泡 / 实时折射透镜；
+ *  - 右侧独立悬浮玻璃圆球一键直达「取快递」，长按呼出侧边栏。
  */
 export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { open: openDrawer } = useDrawer();
-  const { colors, isDark } = useTheme();
+  const { colors, isDark, isLiquidGlass, isTelegram } = useTheme();
   const [dockWidth, setDockWidth] = useState(0);
+  const useLensBubble = isLiquidGlass || isTelegram;
 
   const currentRouteName = state.routes[state.index]?.name ?? 'index';
   const activeTabIdx = VISIBLE_TABS.findIndex((t) => t.name === currentRouteName);
@@ -69,19 +72,19 @@ export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
     Animated.parallel([
       Animated.spring(slideAnim, {
         toValue: safeIdx,
-        stiffness: 240,
-        damping: 16,
-        mass: 0.85,
+        stiffness: 310,
+        damping: 22,
+        mass: 0.72,
         useNativeDriver: true,
       }),
       Animated.sequence([
         Animated.parallel([
-          Animated.timing(stretchX, { toValue: 1.16, duration: 90, useNativeDriver: true }),
-          Animated.timing(stretchY, { toValue: 0.91, duration: 90, useNativeDriver: true }),
+          Animated.timing(stretchX, { toValue: 1.13, duration: 75, useNativeDriver: true }),
+          Animated.timing(stretchY, { toValue: 0.93, duration: 75, useNativeDriver: true }),
         ]),
         Animated.parallel([
-          Animated.spring(stretchX, { toValue: 1, stiffness: 320, damping: 14, mass: 0.72, useNativeDriver: true }),
-          Animated.spring(stretchY, { toValue: 1, stiffness: 320, damping: 14, mass: 0.72, useNativeDriver: true }),
+          Animated.spring(stretchX, { toValue: 1, stiffness: 360, damping: 16, mass: 0.68, useNativeDriver: true }),
+          Animated.spring(stretchY, { toValue: 1, stiffness: 360, damping: 16, mass: 0.68, useNativeDriver: true }),
         ]),
       ]),
     ]).start();
@@ -97,8 +100,8 @@ export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
   const tabW = innerW / VISIBLE_TABS.length;
 
   const translateX = slideAnim.interpolate({
-    inputRange: [0, 1, 2],
-    outputRange: [0, tabW, tabW * 2],
+    inputRange: [0, 1, 2, 3],
+    outputRange: [0, tabW, tabW * 2, tabW * 3],
     extrapolate: 'clamp',
   });
 
@@ -108,7 +111,6 @@ export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
       style={[styles.wrap, { paddingBottom: Math.max(insets.bottom, 10) + 8 }]}
     >
       <View style={styles.row} pointerEvents="box-none">
-        {/* 左侧悬浮液态玻璃主导航胶囊 */}
         <View
           style={[
             styles.dockShadow,
@@ -118,7 +120,8 @@ export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
           <LiquidGlass
             variant="dock"
             backdrop="tabContent"
-            cornerRadius={32}
+            interactive
+            cornerRadius={isTelegram ? 28 : 32}
             onLayout={onDockLayout}
             style={styles.dock}
           >
@@ -132,14 +135,26 @@ export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
                     left: pad,
                     top: pad,
                     bottom: pad,
-                    backgroundColor: isDark
-                      ? 'rgba(255, 255, 255, 0.11)'
-                      : 'rgba(0, 0, 0, 0.065)',
+                    borderRadius: isTelegram ? 23 : radius.pill,
+                    backgroundColor: useLensBubble
+                      ? 'transparent'
+                      : isDark
+                        ? 'rgba(255, 255, 255, 0.11)'
+                        : 'rgba(0, 0, 0, 0.065)',
                     borderColor: 'transparent',
                     transform: [{ translateX }, { scaleX: stretchX }, { scaleY: stretchY }],
                   },
                 ]}
-              />
+              >
+                {useLensBubble && (
+                  <LiquidGlass
+                    variant="lens"
+                    backdrop="tabContent"
+                    cornerRadius={isTelegram ? 23 : 27}
+                    style={styles.lensFill}
+                  />
+                )}
+              </Animated.View>
             )}
 
             {VISIBLE_TABS.map((tab, idx) => {
@@ -147,6 +162,13 @@ export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
               const onPress = () => {
                 const route = state.routes.find((r) => r.name === tab.name);
                 if (!route) return;
+                if (tab.name === 'ai') {
+                  hapticTick();
+                  void openNativeAgora().then((ok) => {
+                    if (!ok) navigation.navigate(route.name);
+                  });
+                  return;
+                }
                 const event = navigation.emit({
                   type: 'tabPress',
                   target: route.key,
@@ -172,7 +194,6 @@ export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
           </LiquidGlass>
         </View>
 
-        {/* 右侧独立悬浮玻璃快捷球（一键取快递，长按开侧边栏） */}
         <SpringPressable
           onPress={() => router.push('/express')}
           onLongPress={() => {
@@ -190,10 +211,11 @@ export function BouncyTabBar({ state, navigation }: TabBarLikeProps) {
           <LiquidGlass
             variant="dock"
             backdrop="tabContent"
-            cornerRadius={32}
+            interactive
+            cornerRadius={isTelegram ? 28 : 32}
             style={styles.orb}
           >
-            <Icon name="package" size={23} color={colors.ink} strokeWidth={1.95} />
+            <Icon name="package" size={23} color={isTelegram ? colors.primary : colors.ink} strokeWidth={1.95} />
           </LiquidGlass>
         </SpringPressable>
       </View>
@@ -312,7 +334,7 @@ const styles = StyleSheet.create({
   },
   row: {
     width: '100%',
-    maxWidth: 400,
+    maxWidth: 424,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
@@ -354,6 +376,11 @@ const styles = StyleSheet.create({
     position: 'absolute',
     borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  lensFill: {
+    flex: 1,
+    borderRadius: radius.pill,
   },
   tabBtn: {
     flex: 1,

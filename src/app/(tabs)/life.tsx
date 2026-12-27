@@ -2,7 +2,7 @@ import React, { useMemo } from 'react';
 import { Image, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
-import { font, shadow, spacing, type ThemeColors } from '@/theme';
+import { font, spacing, type ThemeColors } from '@/theme';
 import { useTheme } from '@/providers/ThemeProvider';
 import { LIFE_LINKS, SCHOOL } from '@/config/school';
 import { DrawerMenuButton } from '@/providers/DrawerProvider';
@@ -18,8 +18,8 @@ const BRAND_MARK = require('../../../assets/brand-mark.png');
 export default function LifeScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
+  const { colors, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
 
   const groups = useMemo(() => {
     const map = new Map<string, typeof LIFE_LINKS>();
@@ -70,6 +70,7 @@ export default function LifeScreen() {
                 icon="package"
                 title="取快递"
                 subtitle="官方直达与本地短信码"
+                tintBg={colors.crimsonSoft}
                 tintFg={colors.crimson}
                 onPress={() => router.push('/express')}
               />
@@ -77,6 +78,7 @@ export default function LifeScreen() {
                 icon="toolbox"
                 title="百宝箱"
                 subtitle="本地水印与拼长图"
+                tintBg={colors.primarySoft}
                 tintFg={colors.primary}
                 onPress={() => router.push('/toolbox')}
               />
@@ -84,6 +86,7 @@ export default function LifeScreen() {
                 icon="widgets"
                 title="桌面小组件"
                 subtitle="实时动态课表卡片"
+                tintBg={colors.tealSoft}
                 tintFg={colors.teal}
                 onPress={() => router.push('/widgets')}
               />
@@ -91,6 +94,7 @@ export default function LifeScreen() {
                 icon="calendar"
                 title="周课表"
                 subtitle="莫兰迪网格与调课"
+                tintBg={colors.primarySoft}
                 tintFg={colors.primary}
                 onPress={() => router.push('/schedule')}
               />
@@ -106,7 +110,7 @@ export default function LifeScreen() {
                       onPress={() => open(l.url, l.title)}
                       scaleTo={0.95}
                       accessibilityLabel={l.title}
-                      style={[styles.linkCard, !isDark && shadow.card]}
+                      style={styles.linkCard}
                     >
                       <Icon name={l.icon} size={19} color={colors.primary} strokeWidth={1.9} />
                       <Text style={styles.linkTitle} numberOfLines={1}>
@@ -128,26 +132,30 @@ function BentoTile({
   icon,
   title,
   subtitle,
+  tintBg,
   tintFg,
   onPress,
 }: {
   icon: string;
   title: string;
   subtitle: string;
+  tintBg?: string;
   tintFg: string;
   onPress: () => void;
 }) {
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
+  const { colors, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
   return (
     <View style={styles.bentoCell}>
       <SpringPressable
         onPress={onPress}
         scaleTo={0.95}
         accessibilityLabel={title}
-        style={[styles.bentoCard, !isDark && shadow.card]}
+        style={styles.bentoCard}
       >
-        <Icon name={icon} size={26} color={tintFg} strokeWidth={1.85} />
+        <View style={[styles.bentoIconBadge, { backgroundColor: tintBg ?? colors.primarySoft }]}>
+          <Icon name={icon} size={21} color={tintFg} strokeWidth={2} />
+        </View>
         <View style={styles.tileTextWrap}>
           <Text style={styles.tileTitle} numberOfLines={1}>
             {title}
@@ -161,7 +169,7 @@ function BentoTile({
   );
 }
 
-const makeStyles = (colors: ThemeColors, isDark: boolean) =>
+const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
   StyleSheet.create({
     root: { flex: 1, backgroundColor: 'transparent' },
     flex1: { flex: 1 },
@@ -209,11 +217,25 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
     bentoGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.md },
     bentoCell: { width: '48%' },
     bentoCard: {
-      minHeight: 122,
+      minHeight: 120,
       justifyContent: 'space-between',
-      padding: spacing.lg + 2,
-      borderRadius: 26,
+      padding: spacing.lg,
+      borderRadius: isTelegram ? 16 : 24,
       backgroundColor: colors.surface,
+      overflow: 'hidden',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: isTelegram
+        ? colors.line
+        : isDark
+          ? 'rgba(255, 255, 255, 0.08)'
+          : 'rgba(15, 23, 42, 0.06)',
+    },
+    bentoIconBadge: {
+      width: 38,
+      height: 38,
+      borderRadius: isTelegram ? 11 : 13,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
     tileTextWrap: { marginTop: spacing.md + 4 },
     tileTitle: { fontSize: 17, fontWeight: '700', color: colors.ink, letterSpacing: -0.2 },
@@ -233,8 +255,15 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
       minHeight: 56,
       paddingHorizontal: spacing.md + 2,
       paddingVertical: spacing.sm + 2,
-      borderRadius: 20,
+      borderRadius: isTelegram ? 14 : 18,
       backgroundColor: colors.surface,
+      overflow: 'hidden',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: isTelegram
+        ? colors.line
+        : isDark
+          ? 'rgba(255, 255, 255, 0.08)'
+          : 'rgba(15, 23, 42, 0.06)',
     },
     linkTitle: { flex: 1, fontSize: 14.5, fontWeight: '600', color: colors.ink },
   });

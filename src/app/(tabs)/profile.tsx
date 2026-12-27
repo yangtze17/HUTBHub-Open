@@ -27,7 +27,13 @@ import { Badge, Card, Chip, GlassSwitch, PrimaryButton, Row, Section, Stat } fro
 import { BackdropSource, SilkShowcaseBanner } from '@/components/LiquidGlass';
 import { InfoField, Stepper } from '@/components/InfoField';
 import { PeriodEditor } from '@/components/PeriodEditor';
-import { QuickThemeOrb, ThemeModeControl } from '@/components/ThemeModeControl';
+import {
+  GlassTuningControl,
+  QuickThemeOrb,
+  ThemeAccentControl,
+  ThemeModeControl,
+  UiStyleControl,
+} from '@/components/ThemeModeControl';
 import { FLOATING_TAB_CLEARANCE } from '@/components/BouncyTabBar';
 import { Icon } from '@/components/Icon';
 import type { ImportTaskKind } from '@/types';
@@ -41,7 +47,15 @@ export default function ProfileScreen() {
   const insets = useSafeAreaInsets();
   const data = useAcademicData();
   const { start, progress, lastIssue } = useImport();
-  const { colors, glassEnabled, supportsLiquidGlass, setGlassEnabled } = useTheme();
+  const {
+    colors,
+    uiStyle,
+    isLiquidGlass,
+    isTelegram,
+    glassEnabled,
+    supportsLiquidGlass,
+    setGlassEnabled,
+  } = useTheme();
   const styles = useMemo(() => makeStyles(colors), [colors]);
 
   const [termStartDraft, setTermStartDraft] = useState(data.termStart);
@@ -240,33 +254,72 @@ export default function ProfileScreen() {
         <Section title="外观与桌面">
           <Card style={styles.tight}>
             <View style={styles.themeBlock}>
+              <Text style={styles.appearanceLabel}>明暗外观</Text>
               <ThemeModeControl />
+            </View>
+            <View style={styles.themeBlock}>
+              <Text style={styles.appearanceLabel}>界面风格</Text>
+              <UiStyleControl
+                onChanged={(next) =>
+                  flash(
+                    next === 'liquidGlass'
+                      ? '已切换为液态玻璃风格'
+                      : next === 'telegram'
+                        ? '已切换为轻盈灵动风格'
+                        : '已切换回原版简约风格',
+                  )
+                }
+              />
+              <Text style={styles.appearanceHint}>
+                {isLiquidGlass
+                  ? 'iOS 26 原生液态玻璃 · 干净纯色画布与清爽卡片，悬浮底栏水滴透镜、顶栏圆钮、抽屉与弹窗采用高透无色水晶折射'
+                  : isTelegram
+                    ? '轻盈灵动 · 清爽分组卡片、斯涅尔光学折射与高帧率顺滑动效（浅色澄明浅灰 / 深色深海石板蓝，支持随心配色）'
+                    : '原版简约 · 保留纯净画布与克制磨砂浮层风格'}
+              </Text>
+            </View>
+            <View style={styles.themeBlock}>
+              <Text style={styles.appearanceLabel}>主题配色（8 套精选色盘 · 点击圆点水波换色）</Text>
+              <ThemeAccentControl onChanged={(label) => flash(`已切换主题配色：${label}`)} />
             </View>
             <Row
               icon="sun"
-              title="液态玻璃材质"
+              title="GPU 实时折射材质"
               desc={
                 glassEnabled
                   ? supportsLiquidGlass
-                    ? '已开启 · Android 13+ AGSL 实时折射高光'
+                    ? uiStyle === 'liquidGlass'
+                      ? '已开启 · Android 13+ AGSL 凸透镜折射与棱镜色散'
+                      : uiStyle === 'telegram'
+                        ? '已开启 · Android 13+ 斯涅尔光学折射与双月牙微光'
+                        : '已开启 · Android 13+ AGSL 悬浮浮层折射高光'
                     : '已开启 · 通透磨砂高光材质'
-                  : '已关闭 · 极简纯色省电模式'
+                  : '已关闭 · 纯色省电模式'
               }
               onPress={() => {
                 const next = !glassEnabled;
                 setGlassEnabled(next);
-                flash(next ? '已开启液态玻璃材质' : '已切换为极简纯色材质');
+                flash(next ? '已开启 GPU 实时折射材质' : '已关闭实时折射，切换为省电模式');
               }}
               right={
                 <GlassSwitch
                   value={glassEnabled}
                   onValueChange={(next) => {
                     setGlassEnabled(next);
-                    flash(next ? '已开启液态玻璃材质' : '已切换为极简纯色材质');
+                    flash(next ? '已开启 GPU 实时折射材质' : '已关闭实时折射，切换为省电模式');
                   }}
                 />
               }
             />
+            {glassEnabled && (
+              <View style={styles.glassTuningBlock}>
+                <View style={styles.glassTuningHead}>
+                  <Icon name="sliders" size={15} color={colors.primary} strokeWidth={2} />
+                  <Text style={styles.appearanceLabel}>玻璃通透度与磨砂度（含侧边栏实时同步）</Text>
+                </View>
+                <GlassTuningControl />
+              </View>
+            )}
             <Row
               icon="widgets"
               title="桌面小组件"
@@ -381,6 +434,12 @@ export default function ProfileScreen() {
               onPress={() => void Linking.openURL(SCHOOL.upstream)}
             />
             <Row
+              icon="spark"
+              title="AI 对话模块开源致谢（基于 Agora · GPL-3.0）"
+              desc="https://github.com/newo-ether/Agora"
+              onPress={() => void Linking.openURL('https://github.com/newo-ether/Agora')}
+            />
+            <Row
               icon="trash"
               title={confirmClear ? '再点一次确认清空' : '清空本机教务数据'}
               danger
@@ -447,9 +506,33 @@ const makeStyles = (colors: ThemeColors) =>
     issue: { marginBottom: spacing.lg },
     tight: { paddingVertical: spacing.xs },
     themeBlock: {
-      paddingVertical: spacing.sm + 2,
+      paddingVertical: spacing.sm + 4,
       borderBottomWidth: StyleSheet.hairlineWidth,
       borderColor: colors.line,
+      gap: spacing.sm,
+    },
+    appearanceLabel: {
+      fontSize: 12.5,
+      fontWeight: '700',
+      color: colors.muted,
+      paddingHorizontal: 2,
+    },
+    appearanceHint: {
+      fontSize: 11.5,
+      color: colors.muted,
+      lineHeight: 16.5,
+      paddingHorizontal: 2,
+    },
+    glassTuningBlock: {
+      paddingVertical: spacing.sm + 4,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.line,
+      gap: spacing.sm + 2,
+    },
+    glassTuningHead: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
     },
     glassToggle: {
       width: 48,

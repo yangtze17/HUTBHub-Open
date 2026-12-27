@@ -18,6 +18,7 @@ export function Card({
   onPress,
   onLongPress,
   glass = false,
+  solidOnly = false,
   variant = 'card',
 }: {
   children: React.ReactNode;
@@ -25,13 +26,22 @@ export function Card({
   onPress?: () => void;
   onLongPress?: () => void;
   glass?: boolean;
+  solidOnly?: boolean;
   variant?: LiquidGlassVariant;
 }) {
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
-  const body = glass ? (
+  const { colors, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
+  // 对齐 Apple iOS 26 原生 HIG：常规内容卡片始终保持清爽纯色，仅显式传 glass={true} 的浮层使用液态玻璃
+  const useGlass = !solidOnly && glass;
+  const body = useGlass ? (
     <View style={[styles.glassShadow, isDark && shadow.none]}>
-      <LiquidGlass variant={variant} backdrop="ambient" cornerRadius={radius.lg} style={[styles.cardGlass, style]}>
+      <LiquidGlass
+        variant={variant}
+        backdrop="ambient"
+        interactive={Boolean(onPress || onLongPress)}
+        cornerRadius={isTelegram ? 16 : radius.lg}
+        style={[styles.cardGlass, style]}
+      >
         {children}
       </LiquidGlass>
     </View>
@@ -54,15 +64,15 @@ export function GlassSwitch({
   value: boolean;
   onValueChange: (next: boolean) => void;
 }) {
-  const { isDark } = useTheme();
+  const { colors, isDark, isTelegram } = useTheme();
   const anim = useRef(new Animated.Value(value ? 1 : 0)).current;
 
   useEffect(() => {
     Animated.spring(anim, {
       toValue: value ? 1 : 0,
-      stiffness: 380,
+      stiffness: 420,
       damping: 26,
-      mass: 0.75,
+      mass: 0.7,
       useNativeDriver: true,
     }).start();
   }, [anim, value]);
@@ -71,6 +81,12 @@ export function GlassSwitch({
     inputRange: [0, 1],
     outputRange: [2, 22],
   });
+
+  const activeTrack = isTelegram
+    ? colors.primary
+    : isDark
+      ? '#30D158'
+      : '#34C759';
 
   return (
     <SpringPressable
@@ -85,9 +101,7 @@ export function GlassSwitch({
         switchStyles.track,
         {
           backgroundColor: value
-            ? isDark
-              ? '#30D158'
-              : '#34C759'
+            ? activeTrack
             : isDark
               ? 'rgba(255, 255, 255, 0.16)'
               : 'rgba(15, 23, 42, 0.14)',
@@ -130,8 +144,8 @@ export function Section({
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
 }) {
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
+  const { colors, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
   return (
     <View style={[styles.section, style]}>
       {(title || right) && (
@@ -307,8 +321,8 @@ export function PrimaryButton({
   loading?: boolean;
   icon?: string;
 }) {
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
+  const { colors, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
   return (
     <SpringPressable
       onPress={onPress}
@@ -326,21 +340,29 @@ export function PrimaryButton({
   );
 }
 
-const makeStyles = (colors: ThemeColors, isDark: boolean) =>
+const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
   StyleSheet.create({
+    // 彻底移除 Android Fabric 平铺卡片上的 elevation（规避 RN 0.85 圆角卡片背后叠出方角灰框的原生 Outline 缺陷），
+    // 统一采用 Apple iOS 26 / Telegram 原生超细克制描边 + overflow: 'hidden' 保证 4 角 100% 干净利落
     cardSolid: {
       backgroundColor: colors.surface,
-      borderRadius: radius.lg,
+      borderRadius: isTelegram ? 16 : radius.lg,
       padding: spacing.lg,
-      ...(isDark ? shadow.none : shadow.card),
+      overflow: 'hidden',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: isTelegram
+        ? colors.line
+        : isDark
+          ? 'rgba(255, 255, 255, 0.08)'
+          : 'rgba(15, 23, 42, 0.06)',
     },
     glassShadow: {
-      borderRadius: radius.lg,
-      ...shadow.card,
+      borderRadius: isTelegram ? 16 : radius.lg,
     },
     cardGlass: {
-      borderRadius: radius.lg,
+      borderRadius: isTelegram ? 16 : radius.lg,
       padding: spacing.lg + 2,
+      overflow: 'hidden',
     },
     section: { marginBottom: spacing.xl },
     sectionHead: {
@@ -350,7 +372,12 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
       marginBottom: spacing.md,
       paddingHorizontal: spacing.xs,
     },
-    sectionTitle: { fontSize: 17, fontWeight: '700', color: colors.ink, letterSpacing: -0.2 },
+    sectionTitle: {
+      fontSize: isTelegram ? 14.5 : 17,
+      fontWeight: '700',
+      color: isTelegram ? colors.primary : colors.ink,
+      letterSpacing: isTelegram ? 0.1 : -0.2,
+    },
     badge: {
       paddingHorizontal: spacing.sm + 3,
       paddingVertical: 4.5,
@@ -361,7 +388,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
     stat: { flex: 1, alignItems: 'center', paddingVertical: spacing.sm },
     statValue: { fontSize: font.display - 4, fontWeight: '800', letterSpacing: -0.6 },
     statLabel: { fontSize: font.caption, color: colors.muted, marginTop: 2, fontWeight: '500' },
-    empty: { alignItems: 'center', paddingVertical: spacing.xl, paddingHorizontal: spacing.lg },
+    empty: { alignItems: 'center', paddingVertical: spacing.lg + 4, paddingHorizontal: spacing.lg },
     emptyIconWrap: {
       width: 52,
       height: 52,
@@ -440,7 +467,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
       gap: spacing.sm,
       alignSelf: 'stretch',
       backgroundColor: colors.primary,
-      borderRadius: radius.pill,
+      borderRadius: isTelegram ? 14 : radius.pill,
       paddingVertical: spacing.md + 2,
       paddingHorizontal: spacing.lg,
       minHeight: 52,

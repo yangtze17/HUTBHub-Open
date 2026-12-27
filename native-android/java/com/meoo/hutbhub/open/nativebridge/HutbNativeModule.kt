@@ -40,6 +40,7 @@ import androidx.core.content.FileProvider
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
@@ -52,6 +53,7 @@ import com.facebook.react.modules.core.PermissionAwareActivity
 import com.facebook.react.modules.core.PermissionListener
 import com.meoo.hutbhub.open.R
 import com.meoo.hutbhub.open.express.ExpressSmsScanner
+import com.meoo.hutbhub.open.glass.CourseDetailOverlayController
 import com.meoo.hutbhub.open.glass.ThemeRevealController
 import com.meoo.hutbhub.open.widget.HutbWidgetUpdater
 import com.meoo.hutbhub.open.widget.ScheduleWidgetProvider
@@ -156,7 +158,11 @@ class HutbNativeModule(private val reactCtx: ReactApplicationContext) :
     return hashMapOf(
       "disclaimerAccepted" to (prefs.getString("disclaimerAccepted", "") ?: ""),
       "themeMode" to (prefs.getString("themeMode", "system") ?: "system"),
+      "uiStyle" to (prefs.getString("uiStyle", "classic") ?: "classic"),
+      "themeAccent" to (prefs.getString("themeAccent", "blue") ?: "blue"),
       "glassEnabled" to (prefs.getString("glassEnabled", "1") ?: "1"),
+      "glassTranslucency" to (prefs.getString("glassTranslucency", "50") ?: "50"),
+      "glassFrost" to (prefs.getString("glassFrost", "50") ?: "50"),
       "supportsLiquidGlass" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU),
     )
   }
@@ -169,10 +175,26 @@ class HutbNativeModule(private val reactCtx: ReactApplicationContext) :
       .apply()
   }
 
+  /**
+   * 极速轻量系统栏深浅外观同步（0.05ms，不在运行时调用 AppCompatDelegate.setDefaultNightMode）：
+   * 避免明暗切换结束后触发 Android Activity Configuration Change 导致的 200–400ms 卡顿。
+   */
   @ReactMethod
   fun setNightMode(mode: String) {
     UiThreadUtil.runOnUiThread {
-      runCatching { applyNightMode(mode) }
+      runCatching {
+        val act = reactCtx.currentActivity ?: return@runOnUiThread
+        val win = act.window ?: return@runOnUiThread
+        val isNight = when (mode) {
+          "dark" -> true
+          "light" -> false
+          else -> (act.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        }
+        val controller = WindowInsetsControllerCompat(win, win.decorView)
+        controller.isAppearanceLightStatusBars = !isNight
+        controller.isAppearanceLightNavigationBars = !isNight
+      }
     }
   }
 
@@ -190,7 +212,7 @@ class HutbNativeModule(private val reactCtx: ReactApplicationContext) :
         tapXDp = xDp.toFloat(),
         tapYDp = yDp.toFloat(),
         toDark = toDark,
-        durationMs = durationMs.toLong().coerceIn(380L, 950L),
+        durationMs = durationMs.toLong().coerceIn(320L, 650L),
         anchorTag = anchorTag.toInt(),
       ) { ok ->
         if (!settled) {
@@ -205,6 +227,34 @@ class HutbNativeModule(private val reactCtx: ReactApplicationContext) :
   fun playThemeReveal() {
     UiThreadUtil.runOnUiThread {
       ThemeRevealController.playReveal()
+    }
+  }
+
+  /**
+   * 100% 原生 Android 120fps 课程详情弹层：
+   * 直接挂载在主 Activity DecorView，免除 React/Fabric/SVG 冷挂载掉帧。
+   */
+  @ReactMethod
+  fun showCourseDetail(payloadJson: String, promise: Promise) {
+    UiThreadUtil.runOnUiThread {
+      val act = reactCtx.currentActivity
+      if (act == null || act.isFinishing || act.isDestroyed) {
+        promise.resolve(false)
+        return@runOnUiThread
+      }
+      val ok = try {
+        CourseDetailOverlayController.show(act, payloadJson)
+      } catch (_: Exception) {
+        false
+      }
+      promise.resolve(ok)
+    }
+  }
+
+  @ReactMethod
+  fun dismissCourseDetail() {
+    UiThreadUtil.runOnUiThread {
+      CourseDetailOverlayController.dismiss()
     }
   }
 
@@ -1017,6 +1067,30 @@ class HutbNativeModule(private val reactCtx: ReactApplicationContext) :
     canvas.rotate(rotationDeg, ew / 2f, eh / 2f)
     canvas.drawBitmap(tile, (ew - w) / 2f, (eh - h) / 2f, null)
     return out
+  }
+
+  /** 一键直达完整原生嵌入式开源 Agora AI 对话界面（https://github.com/newo-ether/Agora，GPL-3.0） */
+  @ReactMethod
+  fun openAgoraActivity(promise: Promise) {
+    UiThreadUtil.runOnUiThread {
+      try {
+        val cls = Class.forName("com.newoether.agora.MainActivity")
+        val act = reactCtx.currentActivity
+        val intent = if (act != null) {
+          Intent(act, cls)
+        } else {
+          Intent(reactCtx, cls).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (act != null) {
+          act.startActivity(intent)
+        } else {
+          reactCtx.startActivity(intent)
+        }
+        promise.resolve(true)
+      } catch (t: Throwable) {
+        promise.reject("E_AGORA_LAUNCH", t.message ?: "无法打开 HUTB AI", t)
+      }
+    }
   }
 
   private fun writeToolboxJpeg(bmp: Bitmap, filename: String, quality: Int): File {

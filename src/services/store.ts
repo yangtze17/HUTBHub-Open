@@ -3,7 +3,7 @@ import { initDatabase } from './database';
 import type { CampusKey, SeasonMode } from '@/config/school';
 import type { ShortcutItem } from '@/config/shortcuts';
 import type { HomePinKey } from '@/config/homePins';
-import type { ThemeMode } from '@/theme';
+import type { ThemeAccentId, ThemeMode, UiStyle } from '@/theme';
 
 /**
  * 纯本地存储层：全部课表、教务数据与偏好仅保存在本机 SQLite，不向任何服务器上传。
@@ -21,7 +21,11 @@ export interface Settings {
   showLabCourses: boolean;
   disclaimerAccepted: string;
   themeMode: ThemeMode;
+  uiStyle: UiStyle;
+  themeAccent: ThemeAccentId;
   glassEnabled: boolean;
+  glassTranslucency: number;
+  glassFrost: number;
   shortcuts: ShortcutItem[];
   shortcutsOtherExpanded: boolean;
   cainiaoHistory: string[];
@@ -44,7 +48,11 @@ const DEFAULT_SETTINGS: Settings = {
   showLabCourses: true,
   disclaimerAccepted: '',
   themeMode: 'system',
+  uiStyle: 'classic',
+  themeAccent: 'blue',
   glassEnabled: true,
+  glassTranslucency: 50,
+  glassFrost: 50,
   shortcuts: [],
   shortcutsOtherExpanded: false,
   cainiaoHistory: [],

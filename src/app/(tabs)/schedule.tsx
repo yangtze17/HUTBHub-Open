@@ -44,8 +44,8 @@ export default function ScheduleScreen() {
   const data = useAcademicData();
   const { start, progress } = useImport();
   const today = useNow();
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
+  const { colors, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
 
   const todayIdx = useMemo(() => {
     const d = today.getDay();
@@ -251,7 +251,7 @@ export default function ScheduleScreen() {
               accessibilityLabel="上一周"
               style={styles.arrowShadow}
             >
-              <LiquidGlass variant="button" backdrop="ambient" cornerRadius={21} style={styles.arrow}>
+              <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={21} style={styles.arrow}>
                 <Icon name="chevronLeft" size={20} color={colors.ink} strokeWidth={2} />
               </LiquidGlass>
             </SpringPressable>
@@ -270,7 +270,7 @@ export default function ScheduleScreen() {
               accessibilityLabel="下一周"
               style={styles.arrowShadow}
             >
-              <LiquidGlass variant="button" backdrop="ambient" cornerRadius={21} style={styles.arrow}>
+              <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={21} style={styles.arrow}>
                 <Icon name="chevronRight" size={20} color={colors.ink} strokeWidth={2} />
               </LiquidGlass>
             </SpringPressable>
@@ -336,7 +336,7 @@ export default function ScheduleScreen() {
                 accessibilityLabel="切换夏冬季作息模式"
                 style={styles.seasonShadow}
               >
-                <LiquidGlass variant="button" backdrop="ambient" cornerRadius={999} style={styles.seasonBtn}>
+                <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={999} style={styles.seasonBtn}>
                   <Icon name="clock" size={14} color={colors.primary} />
                   <Text style={styles.seasonText}>
                     {data.seasonMode === 'auto'
@@ -521,7 +521,7 @@ export default function ScheduleScreen() {
   );
 }
 
-const makeStyles = (colors: ThemeColors, isDark: boolean) =>
+const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
   StyleSheet.create({
     outOfTerm: {
       fontSize: font.caption,
@@ -671,11 +671,17 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
       alignItems: 'center',
       justifyContent: 'center',
       paddingVertical: spacing.sm,
-      borderRadius: radius.md,
+      borderRadius: isTelegram ? 12 : radius.md,
       backgroundColor: colors.surface,
-      ...(isDark ? shadow.none : shadow.card),
+      overflow: 'hidden',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: isTelegram
+        ? colors.line
+        : isDark
+          ? 'rgba(255, 255, 255, 0.08)'
+          : 'rgba(15, 23, 42, 0.06)',
     },
-    dayTabActive: { backgroundColor: colors.primary },
+    dayTabActive: { backgroundColor: colors.primary, borderColor: 'transparent' },
     dayTabText: { fontSize: font.label, color: colors.ink, fontWeight: '600' },
     dayTabTextActive: { color: colors.onPrimary, fontWeight: '700' },
     todayDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 3, backgroundColor: colors.primary },

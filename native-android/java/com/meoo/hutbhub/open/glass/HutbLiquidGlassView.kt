@@ -1,5 +1,6 @@
 package com.meoo.hutbhub.open.glass
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -14,7 +15,9 @@ import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
 import android.util.Log
+import android.view.MotionEvent
 import android.view.ViewTreeObserver
+import android.view.animation.DecelerateInterpolator
 import androidx.annotation.RequiresApi
 import com.facebook.react.views.view.ReactViewGroup
 import kotlin.math.abs
@@ -28,14 +31,18 @@ import kotlin.math.min
  *  - 只从 `BackdropRegistry` 采样**同窗口、非祖先、非后代**的 `HutbBackdropSourceView.captureNode`；
  *  - 绝不调用 `source.draw()`、无 `isCapturing` 标志、无条件执行 `super.dispatchDraw(canvas)`，
  *    从根本上彻底杜绝 `RenderNode` 环路崩溃（libhwui SIGSEGV）与子图标/文字消失；
- *  - API 33+：实时 GPU 模糊 + AGSL 超椭圆折射/色散/双角度高光描边；
- *  - API 31–32：实时 GPU 模糊 + 高光描边；
- *  - API 24–30 / 跨窗口 Modal / 关闭开关时：多层丝滑磨砂玻璃回退。
+ *  - 支持双渲染引擎实时切换：
+ *      · `classic`：原版 Glasmio 克制超细微光着色器；
+ *      · `backdrop`：参考 `Kyant0/backdrop` 仿 iOS 26 液态玻璃（凸透镜纵深折射 + 7 波段光谱棱镜色散 +
+ *        vibrancy 1.5x 鲜艳度 + 45° 双轴镜面高光 + 内壁厚度影 + 非拦截指尖径向光晕）；
+ *  - API 31–32：实时 GPU 模糊 + 高光描边；API 24–30 / 跨窗口 / 关闭开关时：丝滑磨砂玻璃回退。
  */
 class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
 
   private var variant: String = "card"
   private var backdropId: String = "ambient"
+  private var engineStyle: String = "classic"
+  private var interactive: Boolean = false
   private var isDark: Boolean = false
   private var glassEnabled: Boolean = true
 
@@ -51,12 +58,23 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
   private var chromaticOverride: Float = -1f
   private var tintColorOverride: Int? = null
   private var tintOpacityOverride: Float = -1f
+  private var translucencyOverride: Float = -1f
+  private var frostOverride: Float = -1f
   private var fallbackCanvasBg: Int? = null
 
   private var currentPadPx: Int = 0
   private var effectDirty: Boolean = true
-  private var shaderFailed: Boolean = false
+  private var classicShaderFailed: Boolean = false
+  private var backdropShaderFailed: Boolean = false
+  private var telegramShaderFailed: Boolean = false
   private var preDrawAttached: Boolean = false
+
+  // Kyant0/backdrop InteractiveHighlight 非拦截指尖光晕状态
+  private var touchX: Float = 0f
+  private var touchY: Float = 0f
+  private var pressProgress: Float = 0f
+  private var pressAnimator: ValueAnimator? = null
+  private val pressInterpolator = DecelerateInterpolator(1.8f)
 
   // 上一帧缓存状态（避免静止帧重复录制 RenderNode）
   private var lastSourceRef: HutbBackdropSourceView? = null
@@ -73,9 +91,11 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
   private val tmpMatrix = Matrix()
   private val matrixVals = FloatArray(9)
 
-  // API 31+ GPU 节点与 API 33+ AGSL 着色器
+  // API 31+ GPU 节点与 API 33+ 三引擎缓存 AGSL 着色器
   private var glassNode: RenderNode? = null
-  private var agslShader: RuntimeShader? = null
+  private var classicShader: RuntimeShader? = null
+  private var backdropShader: RuntimeShader? = null
+  private var telegramShader: RuntimeShader? = null
 
   // 降级与 API 31-32 轮廓绘制工具
   private val clipPath = Path()
@@ -111,6 +131,49 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
     }
   }
 
+  private fun isBackdropEngine(): Boolean = engineStyle == "backdrop"
+
+  private fun isTelegramEngine(): Boolean = engineStyle == "telegram"
+
+  private fun activeRecipe(): GlassRecipe =
+    when (engineStyle) {
+      "backdrop" -> LiquidGlassShaders.backdropRecipeFor(variant, isDark)
+      "telegram" -> LiquidGlassShaders.telegramRecipeFor(variant, isDark)
+      else -> LiquidGlassShaders.recipeFor(variant, isDark)
+    }
+
+  /** 将用户可调「通透度 (0..100，默认 50)」映射为表面遮罩倍率：0%=浓厚实感，50%=基准，100%=极透水晶 */
+  private fun translucencyOpacityFactor(): Float {
+    if (translucencyOverride < 0f) return 1f
+    val t = (translucencyOverride / 100f).coerceIn(0f, 1f)
+    return if (t <= 0.5f) {
+      1.65f - (t / 0.5f) * 0.65f
+    } else {
+      1.0f - ((t - 0.5f) / 0.5f) * 0.80f
+    }
+  }
+
+  /** 将用户可调「磨砂度 (0..100，默认 50)」映射为高斯模糊半径倍率：0%=清澈无雾，50%=基准，100%=强雾毛玻璃 */
+  private fun frostBlurFactor(): Float {
+    if (frostOverride < 0f) return 1f
+    val f = (frostOverride / 100f).coerceIn(0f, 1f)
+    return if (f <= 0.5f) {
+      0.08f + (f / 0.5f) * 0.92f
+    } else {
+      1.0f + ((f - 0.5f) / 0.5f) * 1.40f
+    }
+  }
+
+  private fun resolvedTintOpacity(recipe: GlassRecipe): Float {
+    val base = if (tintOpacityOverride >= 0f) tintOpacityOverride else recipe.tintOpacity
+    return (base * translucencyOpacityFactor()).coerceIn(0.04f, 0.95f)
+  }
+
+  private fun resolvedBlurDp(recipe: GlassRecipe): Float {
+    val base = if (blurOverrideDp >= 0f) blurOverrideDp else recipe.blurDp
+    return (base * frostBlurFactor()).coerceIn(0f, 44f)
+  }
+
   /* ── React Props Setters ── */
 
   fun setVariant(v: String?) {
@@ -131,6 +194,30 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
     }
   }
 
+  fun setEngineStyle(style: String?) {
+    val next = when (style?.trim()?.lowercase()) {
+      "backdrop" -> "backdrop"
+      "telegram" -> "telegram"
+      else -> "classic"
+    }
+    if (engineStyle != next) {
+      engineStyle = next
+      if (next == "classic") {
+        cancelPressHighlight(resetImmediate = true)
+      }
+      markGlassDirty()
+    }
+  }
+
+  fun setInteractive(enabled: Boolean) {
+    if (interactive != enabled) {
+      interactive = enabled
+      if (!enabled) {
+        cancelPressHighlight(resetImmediate = true)
+      }
+    }
+  }
+
   fun setDarkMode(dark: Boolean) {
     if (isDark != dark) {
       isDark = dark
@@ -146,6 +233,7 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
           attachPreDrawIfNeeded()
         } else if (!enabled) {
           detachPreDraw()
+          cancelPressHighlight(resetImmediate = true)
           glassNode?.discardDisplayList()
           lastSourceRef = null
           lastSourceGen = -1L
@@ -233,6 +321,20 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
     }
   }
 
+  fun setTranslucency(value: Float) {
+    if (translucencyOverride != value) {
+      translucencyOverride = value
+      markGlassDirty()
+    }
+  }
+
+  fun setFrost(value: Float) {
+    if (frostOverride != value) {
+      frostOverride = value
+      markGlassDirty()
+    }
+  }
+
   fun setFallbackCanvasBgHex(hex: String?) {
     val parsed = parseColorOrNull(hex)
     if (fallbackCanvasBg != parsed) {
@@ -253,6 +355,70 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
     invalidate()
   }
 
+  /* ── 非拦截指尖光晕观察（绝不消费或干扰 React Native 触摸与滚动手势） ── */
+
+  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    if (
+      interactive &&
+      glassEnabled &&
+      (isBackdropEngine() || isTelegramEngine()) &&
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      width > 0 &&
+      height > 0
+    ) {
+      when (ev.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          touchX = ev.x.coerceIn(0f, width.toFloat())
+          touchY = ev.y.coerceIn(0f, height.toFloat())
+          animatePressProgress(1f, 130L)
+        }
+        MotionEvent.ACTION_MOVE -> {
+          val nx = ev.x.coerceIn(0f, width.toFloat())
+          val ny = ev.y.coerceIn(0f, height.toFloat())
+          if (abs(nx - touchX) > 1.5f || abs(ny - touchY) > 1.5f) {
+            touchX = nx
+            touchY = ny
+            effectDirty = true
+            invalidate()
+          }
+        }
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          animatePressProgress(0f, 240L)
+        }
+      }
+    }
+    return super.dispatchTouchEvent(ev)
+  }
+
+  private fun animatePressProgress(target: Float, durationMs: Long) {
+    pressAnimator?.cancel()
+    if (abs(pressProgress - target) < 0.005f) {
+      pressProgress = target
+      effectDirty = true
+      invalidate()
+      return
+    }
+    pressAnimator = ValueAnimator.ofFloat(pressProgress, target).apply {
+      duration = durationMs
+      interpolator = pressInterpolator
+      addUpdateListener { anim ->
+        pressProgress = anim.animatedValue as Float
+        effectDirty = true
+        invalidate()
+      }
+      start()
+    }
+  }
+
+  private fun cancelPressHighlight(resetImmediate: Boolean) {
+    pressAnimator?.cancel()
+    pressAnimator = null
+    if (resetImmediate && pressProgress != 0f) {
+      pressProgress = 0f
+      effectDirty = true
+    }
+  }
+
   /* ── 生命周期 ── */
 
   override fun onAttachedToWindow() {
@@ -265,6 +431,7 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
   }
 
   override fun onDetachedFromWindow() {
+    cancelPressHighlight(resetImmediate = true)
     detachPreDraw()
     BackdropRegistry.unregisterConsumer(this)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -277,6 +444,8 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
 
   override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
     super.onSizeChanged(w, h, oldw, oldh)
+    touchX = w * 0.5f
+    touchY = h * 0.5f
     effectDirty = true
     lastSourceGen = -1L
   }
@@ -355,18 +524,22 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
     if (unchanged) return true
 
     val density = dm.density
-    val recipe = LiquidGlassShaders.recipeFor(variant, isDark)
-    val blurPx = ((if (blurOverrideDp >= 0f) blurOverrideDp else recipe.blurDp) * density).coerceIn(0f, 80f)
+    val recipe = activeRecipe()
+    val blurPx = (resolvedBlurDp(recipe) * density).coerceIn(0f, 110f)
     val refrHeightPx = ((if (refractionHeightOverrideDp >= 0f) refractionHeightOverrideDp else recipe.refractionHeightDp) * density)
       .coerceIn(0f, min(w, h) * 0.5f)
-    val padPx = ceil(max(blurPx, refrHeightPx) + 6f * density).toInt().coerceIn(8, 88)
+    val refrAmountPx = ((if (refractionAmountOverrideDp >= 0f) refractionAmountOverrideDp else recipe.refractionAmountDp) * density)
+      .coerceIn(0f, 120f)
+    val maxPad = if (isBackdropEngine() || isTelegramEngine()) 124 else 96
+    val padBase = if (isBackdropEngine() || isTelegramEngine()) max(blurPx, max(refrHeightPx, refrAmountPx * 0.65f)) else max(blurPx, refrHeightPx)
+    val padPx = ceil(padBase + 6f * density).toInt().coerceIn(8, maxPad)
     val padChanged = padPx != currentPadPx
     val wasEmpty = !node.hasDisplayList()
     currentPadPx = padPx
 
     val capW = w + padPx * 2
     val capH = h + padPx * 2
-    val canvasBg = fallbackCanvasBg ?: if (isDark) Color.rgb(9, 12, 20) else Color.rgb(242, 244, 248)
+    val canvasBg = fallbackCanvasBg ?: if (isDark) Color.rgb(6, 10, 20) else Color.rgb(235, 241, 250)
 
     val ok = runCatching {
       node.setPosition(0, 0, capW, capH)
@@ -383,7 +556,7 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
         node.endRecording()
       }
       if (effectDirty || wasEmpty || padChanged || lastW != w || lastH != h) {
-        applyRenderEffect(node, w, h, padPx, blurPx, refrHeightPx, density, recipe)
+        applyRenderEffect(node, w, h, padPx, blurPx, refrHeightPx, refrAmountPx, density, recipe)
         effectDirty = false
       }
       true
@@ -417,6 +590,7 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
     padPx: Int,
     blurPx: Float,
     refrHeightPx: Float,
+    refrAmountPx: Float,
     density: Float,
     recipe: GlassRecipe,
   ) {
@@ -426,25 +600,24 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
       null
     }
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !shaderFailed) {
-      val shader = obtainOrCreateShader()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val useBackdrop = isBackdropEngine()
+      val useTelegram = isTelegramEngine()
+      val shader = when {
+        useBackdrop -> obtainBackdropShader()
+        useTelegram -> obtainTelegramShader()
+        else -> obtainClassicShader()
+      }
       if (shader != null) {
         val radii = resolveCornerRadiiPx(w, h, density)
-        val refrAmountPx = (if (refractionAmountOverrideDp >= 0f) refractionAmountOverrideDp else recipe.refractionAmountDp) * density
-        val outerAmountPx = recipe.outerAmountDp * density
         val chromatic = if (chromaticOverride >= 0f) chromaticOverride.coerceIn(0f, 1f) else recipe.chromatic
         val tintRgb = tintColorOverride ?: recipe.tintRgb
-        val tintOpacity = if (tintOpacityOverride >= 0f) tintOpacityOverride.coerceIn(0f, 1f) else recipe.tintOpacity
+        val tintOpacity = resolvedTintOpacity(recipe)
         val rimWidthPx = recipe.rimWidthDp * density
 
         shader.setFloatUniform("size", w.toFloat(), h.toFloat())
         shader.setFloatUniform("cornerRadii", radii[0], radii[1], radii[2], radii[3])
         shader.setFloatUniform("capturePadding", padPx.toFloat())
-        shader.setFloatUniform("refractionHeight", refrHeightPx)
-        shader.setFloatUniform("refractionAmount", refrAmountPx)
-        shader.setFloatUniform("outerAmount", outerAmountPx)
-        shader.setFloatUniform("chromatic", chromatic)
-        shader.setFloatUniform("maxLuma", recipe.maxLuma)
         shader.setFloatUniform("saturation", recipe.saturation)
         shader.setFloatUniform(
           "tintColor",
@@ -458,6 +631,31 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
         shader.setFloatUniform("topSheen", recipe.topSheen)
         shader.setFloatUniform("darkOutline", recipe.darkOutline)
         shader.setFloatUniform("isDark", if (isDark) 1f else 0f)
+
+        if (useTelegram) {
+          shader.setFloatUniform("thickness", max(refrHeightPx, 2f * density))
+          shader.setFloatUniform("refractIndex", max(recipe.depthEffect, 1.12f))
+          shader.setFloatUniform("refractIntensity", recipe.brightnessLift.coerceIn(0.05f, 1.2f))
+          shader.setFloatUniform("touchPos", touchX, touchY)
+          shader.setFloatUniform("pressProgress", pressProgress)
+        } else if (useBackdrop) {
+          shader.setFloatUniform("refractionHeight", refrHeightPx)
+          shader.setFloatUniform("refractionAmount", refrAmountPx)
+          shader.setFloatUniform("depthEffect", recipe.depthEffect)
+          shader.setFloatUniform("chromaticAberration", chromatic)
+          shader.setFloatUniform("brightnessLift", recipe.brightnessLift)
+          shader.setFloatUniform("highlightFalloff", recipe.highlightFalloff)
+          shader.setFloatUniform("innerShadowStrength", recipe.innerShadowStrength)
+          shader.setFloatUniform("touchPos", touchX, touchY)
+          shader.setFloatUniform("pressProgress", pressProgress)
+        } else {
+          val outerAmountPx = recipe.outerAmountDp * density
+          shader.setFloatUniform("refractionHeight", refrHeightPx)
+          shader.setFloatUniform("refractionAmount", refrAmountPx)
+          shader.setFloatUniform("outerAmount", outerAmountPx)
+          shader.setFloatUniform("chromatic", chromatic)
+          shader.setFloatUniform("maxLuma", recipe.maxLuma)
+        }
 
         val shaderEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
         val finalEffect = if (blurEffect != null) {
@@ -474,14 +672,50 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
   }
 
   @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-  private fun obtainOrCreateShader(): RuntimeShader? {
-    agslShader?.let { return it }
+  private fun obtainClassicShader(): RuntimeShader? {
+    if (classicShaderFailed) return null
+    classicShader?.let { return it }
     return try {
-      RuntimeShader(LiquidGlassShaders.LIQUID_GLASS_AGSL).also { agslShader = it }
+      RuntimeShader(LiquidGlassShaders.LIQUID_GLASS_AGSL).also { classicShader = it }
     } catch (t: Throwable) {
-      shaderFailed = true
-      Log.w("HutbLiquidGlass", "AGSL shader compilation failed, degrading to frosted glass", t)
+      classicShaderFailed = true
+      Log.w("HutbLiquidGlass", "Classic AGSL shader compilation failed", t)
       null
+    }
+  }
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private fun obtainBackdropShader(): RuntimeShader? {
+    if (backdropShaderFailed) return null
+    backdropShader?.let { return it }
+    return try {
+      RuntimeShader(LiquidGlassShaders.BACKDROP_LIQUID_GLASS_AGSL).also { backdropShader = it }
+    } catch (t: Throwable) {
+      backdropShaderFailed = true
+      Log.w("HutbLiquidGlass", "Backdrop AGSL shader compilation failed, degrading to frosted glass", t)
+      null
+    }
+  }
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private fun obtainTelegramShader(): RuntimeShader? {
+    if (telegramShaderFailed) return null
+    telegramShader?.let { return it }
+    return try {
+      RuntimeShader(LiquidGlassShaders.TELEGRAM_LIQUID_GLASS_AGSL).also { telegramShader = it }
+    } catch (t: Throwable) {
+      telegramShaderFailed = true
+      Log.w("HutbLiquidGlass", "Telegram AGSL shader compilation failed, degrading to frosted glass", t)
+      null
+    }
+  }
+
+  private fun isActiveShaderReady(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+    return when (engineStyle) {
+      "backdrop" -> !backdropShaderFailed
+      "telegram" -> !telegramShaderFailed
+      else -> !classicShaderFailed
     }
   }
 
@@ -508,7 +742,7 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
     if (!node.hasDisplayList()) return false
 
     val density = resources.displayMetrics.density
-    val useFullAgsl = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !shaderFailed
+    val useFullAgsl = isActiveShaderReady()
 
     return runCatching {
       if (useFullAgsl) {
@@ -520,7 +754,7 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
       }
 
       // API 31–32：原生 GPU Blur + 圆角裁剪 + 半透明色调 + 高光描边
-      val recipe = LiquidGlassShaders.recipeFor(variant, isDark)
+      val recipe = activeRecipe()
       updateClipPath(w, h, density)
       val save = canvas.save()
       canvas.clipPath(clipPath)
@@ -529,8 +763,7 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
       canvas.restoreToCount(save)
 
       val tintRgb = tintColorOverride ?: recipe.tintRgb
-      val tintAlpha = ((if (tintOpacityOverride >= 0f) tintOpacityOverride else recipe.tintOpacity) * 255f)
-        .toInt().coerceIn(0, 255)
+      val tintAlpha = (resolvedTintOpacity(recipe) * 255f).toInt().coerceIn(0, 255)
       fillPaint.color = Color.argb(tintAlpha, Color.red(tintRgb), Color.green(tintRgb), Color.blue(tintRgb))
       canvas.drawPath(clipPath, fillPaint)
       drawSpecularBorder(canvas, w, h, density, recipe)
@@ -540,20 +773,35 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
 
   private fun drawFallbackFrostedGlass(canvas: Canvas, w: Int, h: Int) {
     val density = resources.displayMetrics.density
-    val recipe = LiquidGlassShaders.recipeFor(variant, isDark)
+    val recipe = activeRecipe()
     updateClipPath(w, h, density)
 
+    val opacityFactor = translucencyOpacityFactor()
     fillPaint.color = if (tintColorOverride != null) {
-      val a = ((if (tintOpacityOverride >= 0f) tintOpacityOverride else 0.86f) * 255f).toInt().coerceIn(0, 255)
+      val fallbackA = if (isBackdropEngine() || isTelegramEngine()) 0.72f else 0.86f
+      val baseA = if (tintOpacityOverride >= 0f) tintOpacityOverride else fallbackA
+      val a = ((baseA * opacityFactor).coerceIn(0.08f, 0.96f) * 255f).toInt().coerceIn(0, 255)
       Color.argb(a, Color.red(tintColorOverride!!), Color.green(tintColorOverride!!), Color.blue(tintColorOverride!!))
     } else {
-      recipe.fallbackFillArgb
+      val baseAlpha = Color.alpha(recipe.fallbackFillArgb) / 255f
+      val a = ((baseAlpha * opacityFactor).coerceIn(0.10f, 0.97f) * 255f).toInt().coerceIn(0, 255)
+      Color.argb(
+        a,
+        Color.red(recipe.fallbackFillArgb),
+        Color.green(recipe.fallbackFillArgb),
+        Color.blue(recipe.fallbackFillArgb),
+      )
     }
     canvas.drawPath(clipPath, fillPaint)
 
+    val sheenAlpha = if (isBackdropEngine()) {
+      if (isDark) 42 else 118
+    } else {
+      if (isDark) 24 else 82
+    }
     sheenPaint.shader = LinearGradient(
-      0f, 0f, 0f, h * 0.45f,
-      Color.argb(if (isDark) 24 else 82, 255, 255, 255),
+      0f, 0f, 0f, h * 0.48f,
+      Color.argb(sheenAlpha, 255, 255, 255),
       Color.TRANSPARENT,
       Shader.TileMode.CLAMP,
     )
@@ -562,7 +810,7 @@ class HutbLiquidGlassView(context: Context) : ReactViewGroup(context) {
   }
 
   private fun drawSpecularBorder(canvas: Canvas, w: Int, h: Int, density: Float, recipe: GlassRecipe) {
-    val strokeW = max(1f, 1.0f * density)
+    val strokeW = max(1f, (if (isBackdropEngine()) 1.25f else 1.0f) * density)
     val half = strokeW * 0.5f
     strokeRect.set(half, half, w - half, h - half)
     val radii = resolveCornerRadiiPx(w, h, density)

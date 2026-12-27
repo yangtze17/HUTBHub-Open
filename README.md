@@ -5,27 +5,28 @@
 <h1 align="center">湖工商Hub Open (HUTBHub-Open)</h1>
 
 <p align="center">
-  面向湖南工商大学学生的纯净开源校园课表与效率工具（Expo / React Native + Android 原生 AGSL 液态玻璃引擎）。纯本地存储、无广告、无内购、不含任何第三方商业平台私有协议或逆向脚本。
+  面向湖南工商大学学生的纯净开源校园课表、效率工具与内置原生 AI 对话客户端（Expo / React Native + Jetpack Compose + Android 原生 AGSL 液态玻璃引擎）。纯本地存储、无广告、无内购、不含任何第三方商业平台私有协议或逆向脚本。
 </p>
 
 <p align="center">
-  <a href="#-下载与安装"><img src="https://img.shields.io/badge/Version-v1.0.0-1E6BFF" alt="Version v1.0.0"></a>
-  <a href="#-下载与安装"><img src="https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 7.0+"></a>
+  <a href="#-下载与安装"><img src="https://img.shields.io/badge/Version-v1.1.0-1E6BFF" alt="Version v1.1.0"></a>
+  <a href="#-下载与安装"><img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8.0+"></a>
   <a href="#-开发与构建"><img src="https://img.shields.io/badge/Expo-SDK%2056-000020?logo=expo&logoColor=white" alt="Expo SDK 56"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPLv3"></a>
 </p>
 
-> **非学校官方应用**：本项目为学生个人学习交流的纯净开源项目，衍生自 [JUWPHub](https://github.com/Inonvation/JUWPHub)（GPL-3.0），与湖南工商大学及任何第三方商业平台均无官方隶属、授权或合作关系。
+> **非学校官方应用**：本项目为学生个人学习交流的纯净开源项目，衍生自 [JUWPHub](https://github.com/Inonvation/JUWPHub)（GPL-3.0）并内置集成了开源 AI 客户端 [Agora](https://github.com/newo-ether/Agora)（GPL-3.0），与湖南工商大学及任何第三方商业平台均无官方隶属、授权或合作关系。
 >
 > **🤖 构建说明**：本项目由 **Gemini Neon + Gemini Carbon + DeepSeek V4.1** 联合构建完成，作者仅负责 Prompt 优化等职责。
 
 ## ✨ 核心特性
 
-- **莫兰迪周课表与进行中课程高亮** — 16 色柔和莫兰迪卡片网格、今日圆形徽章、正在上课的课程区块高亮与微胶囊标识；点按弹出纯净只读详情抽屉（零误触、原生驱动丝滑弹出）
-- **课表自定义编辑、调课与可撤销停课** — 支持手动加课（重导教务自动保留自定义课）、编辑课程、临时/后续调课、取消当天单节课与取消以后安排；所有修改/停课均带二次确认并支持随时一键撤销与历史恢复
+- **内置原生多模型 AI 对话（HUTB AI）** — 底部导航栏与侧边栏一键直达内置的原生 Jetpack Compose AI 对话模块（基于开源项目 [newo-ether/Agora](https://github.com/newo-ether/Agora) GPL-3.0，自带多服务商 BYOK 配置、深度思考、Markdown/LaTeX 数学公式渲染、树状分支对话、联网搜索与本地记忆，顶栏支持一键返回主应用）
+- **三套界面风格 + 8 色主题配色 + 实时玻璃通透/磨砂调节** — 内置「原版简约」「液态玻璃（仿 iOS 26 光学凸透镜折射与水滴滑块）」「轻盈灵动（斯涅尔光学折射与清爽分组卡片）」三套界面风格；提供 8 套精选色盘（晴空蓝 / 松石绿 / 丁香紫 / 樱桃粉 / 琥珀金 / 湖水青 / 绯红 / 石墨灰）圆形水波换色；设置页与侧边栏同步支持液态玻璃通透度/磨砂度实时调节
+- **450ms 极速双向圆形明暗切换与 100% 原生 120fps 课程详情弹层** — 明暗主题切换支持 120fps 太阳↔新月同频形变与比例羽化光圈，切后零卡顿可即时交互；课表点按直接调起纯原生 Android `CourseDetailOverlay`（GPU 纹理预烘焙 + `EASE_OUT_QUINT` 丝滑滑入 + 跟手下滑关闭 + 全面屏侧滑返回拦截）
+- **莫兰迪周课表、自定义编辑与可撤销调课/停课** — 16 色柔和莫兰迪卡片网格、今日圆形徽章、正在上课高亮标识；长按课程块或点击「管理」支持手动加课（重导教务自动保留自定义课）、编辑课程、临时/后续调课、取消当天单节课与取消以后安排，全部带二次确认并支持随时一键撤销与历史恢复
 - **南北校区 12 节官方作息表与动态滚动校历** — 内置南/北校区 × 夏季（5 月 1 日起）/ 冬季（10 月 1 日起）作息表并自动随日期切换，支持自定义节次与多学年滚动校历
-- **纯本地 WebView 教务课表导入** — 内置浏览器由用户本人手工登录学校官网，仅在本地解析当前页面 DOM 写入 SQLite（不上传任何凭证或个人数据）
-- **原生 Android 液态玻璃引擎与双向圆形明暗切换** — Android 13+ 同级无环 `RenderNode` + AGSL 实时折射高光（低版本平滑降级），支持浅色 / 深色 / 跟随系统与双向圆形扩散/收回过渡动效，以及线性马达触感反馈
+- **纯本地 WebView 教务课表导入（带实时进度弹窗）** — 内置浏览器由用户本人手工登录学校官网，自动弹出 120fps 实时进度条弹窗（可随时折叠查看网页），仅在本地解析当前页面 DOM 写入 SQLite（不上传任何凭证或个人数据）
 - **桌面动态课表小组件** — 自适应深浅色桌面小组件（2×2 / 4×2 / 4×4），按课程结束节点自动移除已上完课程，无课时显示友好提示
 - **取快递快捷跳转与纯本地短信取件码** — 仅通过系统 URL Scheme / Intent 拉起已安装的官方 App（支持自定义与固定到桌面、菜鸟多单号粘贴清洗跳转），并提供纯离线本机短信取件码提取（仅在用户主动授权扫描时本地解析、过滤验证码、零网络请求）
 - **纯本地百宝箱** — 原生 Android 渲染引擎，支持旋转平铺文字水印与多图等宽竖拼长图，免上传直接保存相册或分享
@@ -33,23 +34,23 @@
 ## 📥 下载与安装
 
 - **国内高速下载源（蒲公英）**：[https://www.pgyer.com/hugongshanghubopen](https://www.pgyer.com/hugongshanghubopen)
-- **GitHub Releases**：在本仓库的 [Releases](https://github.com/yangtze17/HUTBHub-Open/releases) 中下载独立安装包（`HUTBHub-Open-v1.0.0-arm64.apk`，Android 7.0 及以上可用，独立包名 `com.meoo.hutbhub.open`）。
+- **GitHub Releases**：在本仓库的 [Releases](https://github.com/yangtze17/HUTBHub-Open/releases) 中下载独立安装包（`HUTBHub-Open-v1.1.0-arm64.apk`，Android 8.0 及以上可用，独立包名 `com.meoo.hutbhub.open`）。
 - 或按下方说明自行编译。
 
 ## 🔒 数据、隐私与合规说明
 
-- **100% 纯本地存储**：所有课表、考试安排、作息设置、图片处理缓存与本地短信取件码均仅存放在当前设备本地，不向任何自建或第三方服务器上传数据。
+- **100% 纯本地存储**：所有课表、考试安排、作息设置、AI 会话记录与 API Key、图片处理缓存与本地短信取件码均仅存放在当前设备本地，不向任何开发者自建服务器上传数据。
 - **零商业私有接口**：本开源仓库严格不包含任何第三方水控、洗衣或电商平台的私有协议、签名密钥、风控脚本或闭源资源。
 - **首次启动声明**：首次打开应用会展示完整免责声明，需阅读同意后进入主界面。
 
 ## 🛠 开发与构建
 
-环境要求：Node.js 22+、pnpm、JDK 17、Android SDK 36。
+环境要求：Node.js 22+、pnpm、JDK 17、Android SDK 36、NDK 27。
 
 ```bash
 pnpm install                                    # 安装依赖
 pnpm test                                       # 运行全部离线单元测试、合规扫描与 TypeScript 校验
-pnpm exec expo prebuild --platform android      # 生成原生 android/ 工程
+pnpm exec expo prebuild --platform android      # 生成原生 android/ 工程（自动接入 native-android/ 与 agora-embedded/）
 cd android && ./gradlew :app:assembleRelease    # 编译 Release APK
 ```
 
@@ -60,7 +61,8 @@ cd android && ./gradlew :app:assembleRelease    # 编译 Release APK
 ## 🙏 参考与致谢
 
 - **[Inonvation/JUWPHub](https://github.com/Inonvation/JUWPHub)**（GPL-3.0）— 整体校园 Hub 架构理念、强智教务课表 DOM 提取口径、课表调课/撤销交互、桌面小组件与百宝箱设计参考
-- **[Glasmio](https://github.com/M4rc0sx/Glasmio)** — Android 实时液态玻璃材质与纯净 Bento 画布视觉灵感参考
+- **[newo-ether/Agora](https://github.com/newo-ether/Agora)**（GPL-3.0）— 内置原生 Jetpack Compose 多模型 AI 对话引擎与本地知识/公式渲染核心源码来源
+- **[Glasmio](https://github.com/M4rc0sx/Glasmio)** & **[Kyant0/backdrop](https://github.com/Kyant0/backdrop)** — Android 实时液态玻璃光学折射与纯净 Bento 画布视觉灵感参考
 - **腾讯 WorkBuddy** — 感谢提供的免费积分支持
 - **阿里云** — 感谢提供的免费额度支持
 - **Google** — 感谢提供的模型与开发工具支持

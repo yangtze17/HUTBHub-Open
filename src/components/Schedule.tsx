@@ -35,6 +35,7 @@ import {
   weeksText,
 } from '@/services/academic';
 import { hapticLongPress, hapticTap } from '@/services/haptics';
+import { hasNativeCourseDetailBridge, showNativeCourseDetail } from '@/services/nativeBridge';
 import { Icon } from './Icon';
 import { useOverlayPortal } from './Motion';
 import { CourseActionManager, type CourseActionManagerHandle } from './ScheduleModals';
@@ -42,8 +43,11 @@ import { CourseActionManager, type CourseActionManagerHandle } from './ScheduleM
 const SHORT_DAYS = ['一', '二', '三', '四', '五', '六', '日'] as const;
 export const SECTION_HEIGHT = 64;
 const RAIL_WIDTH = 40;
-const SHEET_OFFSCREEN_Y = 420;
-const SHEET_ENTER_EASING = Easing.bezier(0.22, 1, 0.36, 1);
+const SHEET_ENTER_OFFSET_Y = 58;
+const SHEET_EXIT_OFFSET_Y = 44;
+/** 1:1 复刻高速原生弹窗 `EASE_OUT_QUINT` (0.23, 1, 0.32, 1) 与平滑退场曲线 */
+const SHEET_ENTER_EASING = Easing.bezier(0.23, 1, 0.32, 1);
+const SHEET_EXIT_EASING = Easing.bezier(0.0, 0, 0.58, 1);
 
 export function sectionTop(section: number): number {
   return Math.max(0, section - 1) * SECTION_HEIGHT;
@@ -115,8 +119,8 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
 ) {
   const insets = useSafeAreaInsets();
   const { height: winHeight } = useWindowDimensions();
-  const { colors, coursePalette, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
+  const { colors, coursePalette, isDark, isTelegram } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
   const portal = useOverlayPortal();
   const portalIdRef = useRef<string>(`course-detail-${nextDetailSheetSeq++}`);
 
@@ -126,7 +130,8 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
   const [sheetWeek, setSheetWeek] = useState<number>(activeWeek);
 
   const backdrop = useRef(new Animated.Value(0)).current;
-  const sheetY = useRef(new Animated.Value(SHEET_OFFSCREEN_Y)).current;
+  const cardOpacity = useRef(new Animated.Value(0)).current;
+  const sheetY = useRef(new Animated.Value(SHEET_ENTER_OFFSET_Y)).current;
   const visibleRef = useRef(false);
   const closingRef = useRef(false);
   const rafRef = useRef<number | null>(null);
@@ -142,18 +147,24 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
     Animated.parallel([
       Animated.timing(backdrop, {
         toValue: 1,
-        duration: 210,
+        duration: 220,
         easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(cardOpacity, {
+        toValue: 1,
+        duration: 115,
+        easing: Easing.out(Easing.quad),
         useNativeDriver: true,
       }),
       Animated.timing(sheetY, {
         toValue: 0,
-        duration: 250,
+        duration: 360,
         easing: SHEET_ENTER_EASING,
         useNativeDriver: true,
       }),
     ]).start();
-  }, [backdrop, sheetY]);
+  }, [backdrop, cardOpacity, sheetY]);
 
   const close = useCallback(() => {
     if (!visibleRef.current || closingRef.current) return;
@@ -161,19 +172,26 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
     visibleRef.current = false;
     cancelPendingRaf();
     backdrop.stopAnimation();
+    cardOpacity.stopAnimation();
     sheetY.stopAnimation();
 
     Animated.parallel([
       Animated.timing(backdrop, {
         toValue: 0,
         duration: 175,
-        easing: Easing.in(Easing.cubic),
+        easing: SHEET_EXIT_EASING,
+        useNativeDriver: true,
+      }),
+      Animated.timing(cardOpacity, {
+        toValue: 0,
+        duration: 145,
+        easing: SHEET_EXIT_EASING,
         useNativeDriver: true,
       }),
       Animated.timing(sheetY, {
-        toValue: SHEET_OFFSCREEN_Y,
-        duration: 185,
-        easing: Easing.in(Easing.cubic),
+        toValue: SHEET_EXIT_OFFSET_Y,
+        duration: 180,
+        easing: SHEET_EXIT_EASING,
         useNativeDriver: true,
       }),
     ]).start(({ finished }) => {
@@ -182,27 +200,81 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
         setMounted(false);
       }
     });
-  }, [backdrop, cancelPendingRaf, sheetY]);
+  }, [backdrop, cancelPendingRaf, cardOpacity, sheetY]);
 
   useImperativeHandle(
     ref,
     () => ({
       open: (nextItems: DetailCourseItem[], contextWeek?: number) => {
         if (nextItems.length === 0) return;
+        const wk = contextWeek ?? activeWeek;
+
+        // Android 端优先走 100% 纯原生 CourseDetailOverlay（零 React 重绘/零 Fabric/零 SVG 冷挂载，120fps 锁帧）
+        if (hasNativeCourseDetailBridge()) {
+          const headerTitle =
+            nextItems.length > 1 ? `第 ${wk} 周 · 同格 ${nextItems.length} 门课程` : `第 ${wk} 周 · 课程详情`;
+          void showNativeCourseDetail({
+            headerTitle,
+            footerHint: '长按课程或点课表页右上角「管理」可编辑、调课与停课',
+            doneLabel: '知道了',
+            cornerRadius: isTelegram ? 22 : 28,
+            colors: {
+              cardBg: isDark
+                ? isTelegram
+                  ? 'rgba(33, 45, 59, 0.985)'
+                  : 'rgba(28, 28, 32, 0.985)'
+                : 'rgba(255, 255, 255, 0.99)',
+              cardBorder: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
+              backdrop: isDark ? 'rgba(0, 0, 0, 0.58)' : 'rgba(15, 23, 42, 0.38)',
+              handle: isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.14)',
+              surfaceAlt: colors.surfaceAlt,
+              line: colors.line,
+              ink: colors.ink,
+              muted: colors.muted,
+              faint: colors.faint,
+              primary: colors.primary,
+              primarySoft: colors.primarySoft,
+              onPrimary: colors.onPrimary,
+              teal: colors.teal,
+              tealSoft: colors.tealSoft,
+            },
+            items: nextItems.map(({ course, clockStr, colorIndex, isOngoing }) => {
+              const palette = coursePalette[colorIndex % coursePalette.length];
+              return {
+                name: course.name,
+                timeText: `${WEEKDAY_LABELS[course.day - 1] ?? ''} 第 ${course.startSection}–${course.endSection} 节${
+                  clockStr ? `（${clockStr}）` : ''
+                }`,
+                roomText: course.room || '未注明地点',
+                teacherText: course.teacher || '未注明教师',
+                weeksText: weeksText(course.weeks) || '未注明',
+                isOngoing: Boolean(isOngoing),
+                isLab: course.kind === 'lab',
+                isCustom: Boolean(course.isCustom),
+                barColor: palette.bar,
+                tintBgColor: palette.bg,
+              };
+            }),
+          });
+          return;
+        }
+
         cancelPendingRaf();
         closingRef.current = false;
         visibleRef.current = true;
         backdrop.stopAnimation();
+        cardOpacity.stopAnimation();
         sheetY.stopAnimation();
         backdrop.setValue(0);
-        sheetY.setValue(SHEET_OFFSCREEN_Y);
-        setSheetWeek(contextWeek ?? activeWeek);
+        cardOpacity.setValue(0);
+        sheetY.setValue(SHEET_ENTER_OFFSET_Y);
+        setSheetWeek(wk);
         setItems(nextItems);
         setMounted(true);
         setOpenSeq((n) => n + 1);
       },
     }),
-    [activeWeek, backdrop, cancelPendingRaf, sheetY],
+    [activeWeek, backdrop, cancelPendingRaf, cardOpacity, colors, coursePalette, isDark, isTelegram, sheetY],
   );
 
   // 等待首帧原生布局提交后在下一 VSync 帧启动纯原生驱动动画，彻底避免冷挂载吞掉前 3–4 帧
@@ -233,26 +305,29 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
   const panResponder = useMemo(
     () =>
       PanResponder.create({
-        onMoveShouldSetPanResponder: (_, g) => g.dy > 6 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
+        onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 6 && Math.abs(g.dy) > Math.abs(g.dx) * 1.15,
         onPanResponderMove: (_, g) => {
-          const dy = Math.max(0, g.dy);
+          // 向上拖曳给 Telegram BottomSheet 柔和橡皮筋阻尼，向下拖曳 1:1 丝滑跟手
+          const dy = g.dy >= 0 ? g.dy : g.dy * 0.14;
           sheetY.setValue(dy);
-          backdrop.setValue(Math.max(0.25, 1 - dy / 220));
+          if (g.dy >= 0) {
+            backdrop.setValue(Math.max(0.2, 1 - g.dy / 220));
+          }
         },
         onPanResponderRelease: (_, g) => {
-          if (g.dy > 64 || g.vy > 0.6) {
+          if (g.dy > 58 || g.vy > 0.52) {
             close();
           } else {
             Animated.parallel([
               Animated.timing(sheetY, {
                 toValue: 0,
-                duration: 180,
+                duration: 210,
                 easing: SHEET_ENTER_EASING,
                 useNativeDriver: true,
               }),
               Animated.timing(backdrop, {
                 toValue: 1,
-                duration: 150,
+                duration: 170,
                 easing: Easing.out(Easing.cubic),
                 useNativeDriver: true,
               }),
@@ -341,7 +416,16 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
     });
 
     return (
-      <View style={styles.sheetRoot} collapsable={false}>
+      <View
+        style={[
+          styles.sheetRoot,
+          {
+            paddingTop: Math.max(insets.top, 20) + 12,
+            paddingBottom: Math.max(insets.bottom, 20) + 52,
+          },
+        ]}
+        collapsable={false}
+      >
         <Animated.View
           style={[
             styles.sheetBackdrop,
@@ -354,13 +438,15 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
           <Pressable style={styles.fillPress} onPress={close} accessibilityLabel="关闭课程详情" />
         </Animated.View>
 
+        {/* 非 Android 回退容器：零缩放重光栅化 + GPU 硬件层纹理缓存 + EASE_OUT_QUINT 360ms 丝滑滑入 */}
         <Animated.View
           collapsable={false}
+          renderToHardwareTextureAndroid
           style={[
             styles.sheetCard,
             {
               maxHeight: maxSheetH,
-              marginBottom: Math.max(insets.bottom, 10) + 10,
+              opacity: cardOpacity,
               transform: [{ translateY: sheetY }],
             },
           ]}
@@ -408,10 +494,12 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
     );
   }, [
     backdrop,
+    cardOpacity,
     close,
     colors,
     coursePalette,
     insets.bottom,
+    insets.top,
     isDark,
     items,
     maxSheetH,
@@ -498,7 +586,7 @@ export const CourseCard = React.memo(function CourseCard({
   onPress?: () => void;
   onLongPress?: () => void;
 }) {
-  const { colors, coursePalette, isDark } = useTheme();
+  const { colors, coursePalette, isDark, isLiquidGlass } = useTheme();
   const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
   const palette = coursePalette[course.colorIndex % coursePalette.length];
   const cleanRoom = (course.room || '').trim().replace(/^@+/, '');
@@ -778,7 +866,7 @@ export const WeekGrid = React.memo(function WeekGrid({
   onAddAtCell?: (day: number, section: number) => void;
   onManageSlot?: (courses: Course[], week: number) => void;
 }) {
-  const { colors, coursePalette, isDark } = useTheme();
+  const { colors, coursePalette, isDark, isLiquidGlass } = useTheme();
   const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
   const detailRef = useRef<CourseDetailSheetHandle>(null);
   const fallbackManageRef = useRef<CourseActionManagerHandle>(null);
@@ -1034,7 +1122,7 @@ export function DayCourseList({
   );
 }
 
-const makeStyles = (colors: ThemeColors, isDark: boolean) =>
+const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
   StyleSheet.create({
     pressed: { opacity: 0.72 },
     cardPressed: { opacity: 0.78 },
@@ -1074,14 +1162,14 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
     timelineBody: { flex: 1 },
 
     grid: {
-      backgroundColor: colors.surface,
+      backgroundColor: 'transparent',
       borderRadius: radius.lg,
       overflow: 'hidden',
     },
     headRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      backgroundColor: colors.surface,
+      backgroundColor: 'transparent',
       paddingTop: 8,
       paddingBottom: 7,
       borderBottomWidth: StyleSheet.hairlineWidth,
@@ -1140,7 +1228,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
     },
     railCol: {
       width: RAIL_WIDTH,
-      backgroundColor: colors.surface,
+      backgroundColor: 'transparent',
       borderRightWidth: StyleSheet.hairlineWidth,
       borderColor: colors.line,
       position: 'relative',
@@ -1266,7 +1354,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
 
     sheetRoot: {
       flex: 1,
-      justifyContent: 'flex-end',
+      justifyContent: 'center',
     },
     sheetBackdrop: {
       position: 'absolute',
@@ -1279,19 +1367,19 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
       flex: 1,
     },
     sheetCard: {
-      marginHorizontal: 12,
-      borderRadius: 26,
+      marginHorizontal: 18,
+      borderRadius: isTelegram ? 22 : 28,
       paddingHorizontal: spacing.xl,
       paddingTop: spacing.sm + 2,
       paddingBottom: spacing.lg + 2,
-      backgroundColor: isDark ? 'rgba(28, 28, 32, 0.99)' : 'rgba(255, 255, 255, 0.995)',
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.08)',
-      shadowColor: '#000000',
-      shadowOpacity: isDark ? 0.34 : 0.14,
-      shadowRadius: 14,
-      shadowOffset: { width: 0, height: 6 },
-      elevation: 6,
+      backgroundColor: isDark
+        ? isTelegram
+          ? 'rgba(33, 45, 59, 0.98)'
+          : 'rgba(28, 28, 32, 0.98)'
+        : 'rgba(255, 255, 255, 0.985)',
+      overflow: 'hidden',
+      borderWidth: 1,
+      borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
     },
     sheetDragZone: {
       paddingTop: 2,

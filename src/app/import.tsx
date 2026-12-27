@@ -1,17 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import {
   ActivityIndicator,
+  Animated,
+  Easing,
   Linking,
   Platform,
   Pressable,
   StyleSheet,
   Text,
   View,
+  type LayoutChangeEvent,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import WebView, { type WebViewMessageEvent } from 'react-native-webview';
-import type { Course, ScheduleExtract, ScoreRecord } from '@/types';
+import type { Course, ImportTaskKind, ScheduleExtract, ScoreRecord } from '@/types';
 import {
   JwUrls,
   LAB_EXTRACT_JS,
@@ -41,12 +44,14 @@ import {
 } from '@/services/parsers';
 import { getCourses, replaceCourses, replaceExams, replaceScores, saveProfile, setSetting } from '@/services/store';
 import { resolveTermStart } from '@/services/academic';
-import { useImport } from '@/services/importContext';
+import { TASK_LABEL, useImport } from '@/services/importContext';
 import { useAcademicSnapshot } from '@/providers/AcademicProvider';
 import { font, radius, spacing, type ThemeColors } from '@/theme';
 import { useTheme } from '@/providers/ThemeProvider';
 import { Icon } from '@/components/Icon';
+import { LiquidGlass } from '@/components/LiquidGlass';
 import { SpringPressable, TelegramHeader, TelegramSubPage } from '@/components/Motion';
+import { hapticSuccess, hapticTap, hapticWarning } from '@/services/haptics';
 
 /**
  * 固定 UA。
@@ -99,6 +104,39 @@ const SCORE_PAGE_SIZE = 200;
 /** 成绩最多翻这么多页，防止教务 count 异常时一直往下翻 */
 const SCORE_MAX_PAGES = 6;
 
+const IMPORT_PHASE_LABELS = ['会话验证', '打开页面', '解析课表', '写入本机'] as const;
+
+interface ImportOverlayState {
+  visible: boolean;
+  minimized: boolean;
+  status: 'running' | 'success' | 'error';
+  phaseIndex: 0 | 1 | 2 | 3;
+  percent: number;
+  /** 允许轻微自动平滑递增的上限（避免等待教务回传时进度条静止造成卡死错觉） */
+  trickleCap: number;
+  title: string;
+  subtitle: string;
+  summary: string;
+  extraSynced: string[];
+  errorMsg: string;
+  taskKind: ImportTaskKind | null;
+}
+
+const INITIAL_OVERLAY: ImportOverlayState = {
+  visible: false,
+  minimized: false,
+  status: 'running',
+  phaseIndex: 0,
+  percent: 0,
+  trickleCap: 0,
+  title: '正在同步教务数据',
+  subtitle: '正在准备导入环境…',
+  summary: '',
+  extraSynced: [],
+  errorMsg: '',
+  taskKind: null,
+};
+
 /**
  * 教务导入页。
  *
@@ -108,27 +146,14 @@ const SCORE_MAX_PAGES = 6;
  * 因此由用户在 WebView 内亲手完成认证，会话 cookie 留在 WebView 里，
  * 再用同源 fetch / DOM 注入把数据取回来——与 JUWPHub 同一策略。
  *
- * 白屏排障要点（2026-12-13 第 4 轮）：
- *  · 统一身份认证是 Vue 单页应用（`<div id=root>` + app.js 渲染），
- *    旧实现把 onShouldStartLoadWithRequest 里的 req.url 回写进 source，
- *    每次站内跳转都会让 WebView 重新加载一次 → 页面「闪一下变纯白」。
- *    现在导航一律交给 WebView 自己处理，只有工具条按钮才显式换 URL。
- *  · 旧实现把非 hutb.edu.cn 的主框架请求全部 block，认证平台若跳到
- *    其它域名（统一门户、CAS 票据校验页）就会直接白屏。现在只拦非 http(s) 协议。
- *  · 新增页面健康探针：正文与 #root 都是空的就弹出「重新加载」浮层。
- *
- * 白屏排障要点（2026-12-13 第 8 轮，对齐上游 JwImportScreen.configureForJw）：
- *  · 关键根因是 GPU 合成层：小米/红米等机型硬件加速下，页面 DOM 与 JS 都正常
- *    （注入能跑、能抓到数据），但整面渲染成纯白。上游用
- *    `setLayerType(View.LAYER_TYPE_SOFTWARE, null)` 强制软件渲染解决，
- *    这里对应 WebView 的 `androidLayerType="software"`，不能省。
- *  · 导航一律注入 location 改变、保留同一个 WebView 实例；bump key 会销毁实例，
- *    连 CAS 内存态和渲染表面一起丢掉，这也是「点一下按钮就白」的直接原因。
+ * v2.0.8：新增实时进度条弹窗（`ImportProgressOverlay`），登录后自动跳转并抓取时
+ * 以流畅 120fps 原生驱动进度条、四步状态流与实时日志卡片直观呈现导入进度，
+ * 支持随时收起查看底层网页，导入完成后一键直达课表查看结果。
  */
 
 export default function ImportScreen() {
-  const { colors } = useTheme();
-  const styles = useMemo(() => makeStyles(colors), [colors]);
+  const { colors, isDark, isLiquidGlass } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
   const router = useRouter();
   const { pending, step, finish, progress, cancel } = useImport();
   const { refresh: refreshAcademic } = useAcademicSnapshot();
@@ -143,6 +168,8 @@ export default function ImportScreen() {
   const [loadError, setLoadError] = useState('');
   /** 自己管加载遮罩：不用 startInLoadingState，避免 Android 重定向后遮罩卡住不消失 */
   const [pageLoading, setPageLoading] = useState(true);
+  const [overlay, setOverlay] = useState<ImportOverlayState>(INITIAL_OVERLAY);
+
   const poller = useRef<ReturnType<typeof setInterval> | null>(null);
   const healthTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadGuard = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -166,10 +193,130 @@ export default function ImportScreen() {
   const domTry = useRef(0);
   const stepRef = useRef(step);
   stepRef.current = step;
+  const progressRef = useRef(progress);
+  progressRef.current = progress;
+  const lastTaskKindRef = useRef<ImportTaskKind | null>(pending);
+  if (pending) lastTaskKindRef.current = pending;
+  const currentPendingRef = useRef<ImportTaskKind | null>(pending);
+  currentPendingRef.current = pending;
+  /** 本轮正在执行的任务类型（支持失败后在弹窗内直接重试，不受 finish(false) 清空 pending 影响） */
+  const activeTaskRef = useRef<ImportTaskKind | null>(pending);
+  if (pending) activeTaskRef.current = pending;
 
   const append = useCallback((line: string) => {
     setLog((prev) => [`${new Date().toLocaleTimeString('zh-CN', { hour12: false })}  ${line}`, ...prev].slice(0, 8));
   }, []);
+
+  /** 按当前多任务队列（单任务或一键全部）折算 0..99% 总进度 */
+  const calcOverallPercent = useCallback((taskFrac: number): number => {
+    const total = Math.max(1, progressRef.current.total || 1);
+    const done = Math.max(0, Math.min(progressRef.current.done || 0, total - 1));
+    const raw = ((done + Math.max(0, Math.min(1, taskFrac))) / total) * 100;
+    return Math.max(4, Math.min(99, Math.round(raw)));
+  }, []);
+
+  const updateOverlayRunning = useCallback(
+    (opts: {
+      phaseIndex: 0 | 1 | 2 | 3;
+      taskFrac: number;
+      capFrac?: number;
+      title?: string;
+      subtitle: string;
+      forceExpand?: boolean;
+      taskKind?: ImportTaskKind | null;
+    }) => {
+      const nextPct = calcOverallPercent(opts.taskFrac);
+      const nextCap = calcOverallPercent(opts.capFrac ?? Math.min(0.95, opts.taskFrac + 0.14));
+      const kind = opts.taskKind ?? pending ?? lastTaskKindRef.current;
+      const taskName = kind ? TASK_LABEL[kind] : '教务数据';
+      const total = Math.max(1, progressRef.current.total || 1);
+      const done = Math.min(total, (progressRef.current.done || 0) + 1);
+      const defaultTitle = total > 1 ? `正在导入${taskName}（${done}/${total}）` : `正在导入${taskName}`;
+
+      setOverlay((prev) => ({
+        ...prev,
+        visible: true,
+        minimized: opts.forceExpand ? false : prev.visible ? prev.minimized : false,
+        status: 'running',
+        phaseIndex: opts.phaseIndex,
+        percent: prev.status === 'running' ? Math.max(prev.percent, nextPct) : nextPct,
+        trickleCap: Math.max(nextPct, nextCap),
+        title: opts.title ?? defaultTitle,
+        subtitle: opts.subtitle,
+        errorMsg: '',
+        taskKind: kind,
+      }));
+    },
+    [calcOverallPercent, pending],
+  );
+
+  const completeTaskAndOverlay = useCallback(
+    (ok: boolean, message: string, termNote?: string) => {
+      const kind = pending ?? lastTaskKindRef.current;
+      const total = Math.max(1, progressRef.current.total || 1);
+      const done = progressRef.current.done || 0;
+      const isLastInQueue = done + 1 >= total;
+
+      if (!ok) {
+        hapticWarning();
+        setOverlay((prev) => ({
+          ...prev,
+          visible: true,
+          minimized: false,
+          status: 'error',
+          title: kind ? `${TASK_LABEL[kind]}导入未完成` : '教务导入未完成',
+          subtitle: message || '抓取失败，请检查页面后重试',
+          errorMsg: message || '导入失败',
+          taskKind: kind,
+        }));
+        finish(false, message);
+        return;
+      }
+
+      if (isLastInQueue) {
+        hapticSuccess();
+        void refreshAcademic();
+        setOverlay((prev) => ({
+          ...prev,
+          visible: true,
+          minimized: false,
+          status: 'success',
+          phaseIndex: 3,
+          percent: 100,
+          trickleCap: 100,
+          title: kind ? `${TASK_LABEL[kind]}导入完成` : '教务数据导入完成',
+          subtitle: termNote ? `已安全写入本机（${termNote}）` : '已安全写入本机数据库',
+          summary: message,
+          errorMsg: '',
+          taskKind: kind,
+        }));
+      } else {
+        // 多任务队列中的中间环节完成：保持弹窗平滑连贯进入下一项任务
+        updateOverlayRunning({
+          phaseIndex: 3,
+          taskFrac: 0.96,
+          capFrac: 0.99,
+          subtitle: `${message} 已入库，正在衔接下一项任务…`,
+          taskKind: kind,
+        });
+      }
+      finish(true, message);
+    },
+    [finish, pending, refreshAcademic, updateOverlayRunning],
+  );
+
+  /** 等待网络/DOM 回传期间温和递增进度，消除「停在某个数字不动像卡死」的焦虑 */
+  useEffect(() => {
+    if (!overlay.visible || overlay.status !== 'running') return undefined;
+    const timer = setInterval(() => {
+      setOverlay((prev) => {
+        if (!prev.visible || prev.status !== 'running') return prev;
+        if (prev.percent >= prev.trickleCap || prev.percent >= 96) return prev;
+        return { ...prev, percent: prev.percent + 1 };
+      });
+    }, 380);
+    return () => clearInterval(timer);
+  }, [overlay.visible, overlay.status]);
 
   function stopPoller() {
     if (poller.current) {
@@ -245,14 +392,6 @@ export default function ImportScreen() {
 
   /**
    * 白屏自动恢复。
-   *
-   * 起点是上游 JwImportScreen.kt:446-455 的做法：启动时先 loadUrl(SSO_WARMUP)
-   * 再 loadUrl(startUrl)，用一次预热请求把统一认证侧的会话/网关叫醒；
-   * 上游同样带了一段「主框架在教务域内反复被打回登录页就 fallback 重载」的兜底。
-   * 这里做成补救式两跳：第 1 次原地 reload（保留 Cookie 与内存会话），
-   * 第 2 次改从教务入口进（由教务自己 302 到 CAS，绕开直接访问 CAS 时
-   * 可能拿不到 service 票据的路径），两次都不行才把浮层交回用户。
-   * 计数在探针探到内容时清零，避免正常使用中被误计。
    */
   const recover = useCallback(
     (reason: string) => {
@@ -301,21 +440,9 @@ export default function ImportScreen() {
     if (task === 'schedule') return JwUrls.ALL_SCHEDULE_PAGE;
     // 湖南工商大学教务的单独实验课表页（toXskb.do）默认不加载课程，优先从「全部课表」页导入实验与理论课
     if (task === 'lab') return JwUrls.ALL_SCHEDULE_PAGE;
-    // 成绩/考试/主页的壳页都是 frameset，顶层直连会被强智判「非法访问」。
-    // 抓取本身走页内同源 fetch（只要还在教务域就行），所以这里统一停在教务入口，
-    // 由教务自己把 frameset 拼出来 —— 用户看到的也是正常的教务界面。
     return JwUrls.JW_ENTRY;
   }, []);
 
-  /**
-   * 显式换页：只有按钮/编排需要换地址时才走这里。
-   *
-   * 不在当前页面里重建 WebView（旧实现 bump key），也不再依赖注入 location：
-   *  · 重建实例会丢掉 CAS 登录后留在内存里的 SPA 状态与渲染表面，表现就是一片纯白；
-   *  · 注入 location 只在「页面 JS 还活着」时有效，白屏那一刻会被直接丢弃，
-   *    于是用户点了「个人课表」什么都不发生 —— 与自动恢复同一条路（切 source）才可靠；
-   *  · 目标地址与当前地址相同（连点两次「个人课表」）时 loadUrl 内部改成 reload。
-   */
   const navigateTo = useCallback(
     (next: string, note?: string) => {
       console.log('[import] 工具条换页', { from: urlNow.current, to: next });
@@ -325,19 +452,23 @@ export default function ImportScreen() {
     [append, loadUrl],
   );
 
-  /** 用户完成登录后，自动跳到当前任务对应的教务页面 */
+  /** 用户完成登录后，自动跳到当前任务对应的教务页面，并弹出实时进度条弹窗 */
   const gotoTarget = useCallback(() => {
     const next = targetFor(pending);
+    const shortName = pending === 'schedule' || pending === 'lab' ? '全部课表页' : `${pending ? TASK_LABEL[pending] : '教务'}页面`;
+    if (pending) {
+      updateOverlayRunning({
+        phaseIndex: 1,
+        taskFrac: 0.18,
+        capFrac: 0.36,
+        subtitle: `已通过统一身份认证，正在打开${shortName}…`,
+        forceExpand: true,
+        taskKind: pending,
+      });
+    }
     navigateTo(next, `打开${next.split('/jsxsd')[1] ?? next}`);
-  }, [pending, targetFor, navigateTo]);
+  }, [pending, targetFor, navigateTo, updateOverlayRunning]);
 
-  /**
-   * 轮询会话号。
-   *
-   * `stopPoller()` 只能停掉 interval，**已经注入出去的那次求值仍会晚一步回传**。
-   * 成绩分页每页都重建 poller，若不校验代号，上一页的迟到回传会被当成这一页的结果：
-   * 导入条数与教务对不上、甚至整页重复。每轮注入带上自己的代号，对不上就丢弃。
-   */
   const pollGen = useRef(0);
   const pendingRef = useRef<{ gen: number; onText: (t: string) => void; onError: (m: string) => void } | null>(null);
 
@@ -363,9 +494,12 @@ export default function ImportScreen() {
     [],
   );
 
-  const runTask = useCallback(async () => {
+  const runTask = useCallback(async (overrideTask?: ImportTaskKind) => {
     const wv = webview.current;
-    if (!wv) return;
+    const pending = overrideTask ?? currentPendingRef.current ?? activeTaskRef.current;
+    if (!wv || !pending) return;
+    activeTaskRef.current = pending;
+    lastTaskKindRef.current = pending;
     lastRunStep.current = stepRef.current;
     domTry.current = 0;
     setBusy(true);
@@ -376,6 +510,13 @@ export default function ImportScreen() {
       const gen = extractGen.current + 1;
       extractGen.current = gen;
       append(`直接解析当前${label}页面（含同源子框架）`);
+      updateOverlayRunning({
+        phaseIndex: 2,
+        taskFrac: 0.46,
+        capFrac: 0.72,
+        subtitle: `正在扫描当前${label}页面与同源子框架…`,
+        taskKind: pending,
+      });
       console.log('[import] DOM 主路径注入', { kind, urlNow: urlNow.current });
       wv.injectJavaScript(bridgeJs(`extract:${gen}`, expr));
       stopExtractGuard();
@@ -385,20 +526,18 @@ export default function ImportScreen() {
         setBusy(false);
         const msg = `${label}没有回传，请确认页面已停在该课表页后重试`;
         append(msg);
-        finish(false, msg);
+        completeTaskAndOverlay(false, msg);
       }, EXTRACT_GUARD_MS);
       return;
     }
     if (pending === 'scores') {
-      /**
-       * 拉一页成绩并等回传。
-       *
-       * 必须每页都走 pollResult —— 它负责启动轮询 interval，
-       * 而 `evaluateJavascript` 不返回 Promise，结果只能靠 window.__qzJson 轮询回收。
-       * 旧实现只在第 1 页调了 pollResult，第 2 页起改成「注入 + 手动 setTimeout」，
-       * 轮询器早就被 stopPoller() 停了 → 后续每页都读不到结果，空等 9 秒后被静默跳过，
-       * 成绩总分页只导入了第一页 200 条，界面上却没有任何提示。
-       */
+      updateOverlayRunning({
+        phaseIndex: 2,
+        taskFrac: 0.36,
+        capFrac: 0.56,
+        subtitle: '正在拉取第 1 页成绩记录…',
+        taskKind: 'scores',
+      });
       const fetchPage = (page: number): Promise<{ text: string; err: string }> =>
         new Promise((resolve) => {
           let settled = false;
@@ -422,8 +561,6 @@ export default function ImportScreen() {
           if (!first.text && first.err) throw new Error(first.err);
           const page = parseScorePage(first.text);
           const all: ScoreRecord[] = [...page.rows];
-          // count 是总条数（layui 口径）。取不到 count 或 count 只等于单页时，
-          // 再按「正好满一页」判断可能还有下一页，不能只靠 count > rows.length。
           const total = Number.isFinite(page.count) && page.count > 0 ? page.count : 0;
           const pages = total > all.length
             ? Math.min(Math.ceil(total / SCORE_PAGE_SIZE), SCORE_MAX_PAGES)
@@ -432,6 +569,14 @@ export default function ImportScreen() {
               : 1;
           let missed = 0;
           for (let p = 2; p <= pages; p += 1) {
+            const frac = 0.42 + ((p - 1) / Math.max(1, pages)) * 0.42;
+            updateOverlayRunning({
+              phaseIndex: 2,
+              taskFrac: frac,
+              capFrac: Math.min(0.88, frac + 0.08),
+              subtitle: `正在拉取第 ${p} / ${pages} 页成绩（已获取 ${all.length} 条）…`,
+              taskKind: 'scores',
+            });
             const next = await fetchPage(p);
             if (!next.text) {
               missed += 1;
@@ -444,21 +589,26 @@ export default function ImportScreen() {
             }
           }
           if (missed > 0) {
-            // 不能把只抓到一半的成绩写进去：replaceScores 是全表覆盖，
-            // 写一半等于把用户已有的完整成绩削掉。宁可不写，让用户重试。
             const msg = `成绩有 ${missed} 页没取到（网络超时或会话中断），本次未写入以免覆盖已导入的成绩，请重试`;
             append(msg);
-            finish(false, msg);
+            completeTaskAndOverlay(false, msg);
             return;
           }
+          updateOverlayRunning({
+            phaseIndex: 3,
+            taskFrac: 0.88,
+            capFrac: 0.96,
+            subtitle: `共解析 ${all.length} 条成绩，正在写入本机数据库…`,
+            taskKind: 'scores',
+          });
           await replaceScores(all);
           await setSetting('lastImportAt', Date.now());
           append(`成绩导入 ${all.length} 条`);
-          finish(true, `成绩 ${all.length} 条`);
+          completeTaskAndOverlay(true, `成绩 ${all.length} 条`);
         } catch (e) {
           const msg = (e as Error).message;
           append(`成绩解析失败：${msg}`);
-          finish(false, msg);
+          completeTaskAndOverlay(false, msg);
         } finally {
           stopPoller();
           setBusy(false);
@@ -467,18 +617,19 @@ export default function ImportScreen() {
       return;
     }
     if (pending === 'exams') {
-      // 必须带真实学期号去查，落库也用同一个 key：
-      // 旧实现传空串再写死成 'current'，与「我的」页按学期号查询的路径完全对不上，
-      // 表现就是「考试安排导入了但列表永远为空」。
+      updateOverlayRunning({
+        phaseIndex: 2,
+        taskFrac: 0.44,
+        capFrac: 0.78,
+        subtitle: '正在拉取本学期考试安排…',
+        taskKind: 'exams',
+      });
       let term = '';
       try {
         term = await readStoredTerm();
       } catch (e) {
-        // 读设置抛错（库被锁/初始化失败）时不能把 busy 留在 true：
-        // runTask 是 async、调用方是 `void runTask()`，从这里抛出去就是未处理的 rejection，
-        // 既没有提示，「开始抓取」也永久禁用，用户只能退出重进。
         setBusy(false);
-        finish(false, `读取学期失败：${(e as Error).message}`);
+        completeTaskAndOverlay(false, `读取学期失败：${(e as Error).message}`);
         return;
       }
       wv.injectJavaScript(examFetchJs(term, 1));
@@ -487,13 +638,20 @@ export default function ImportScreen() {
           stopPoller();
           try {
             const page = parseExamPage(text, term);
+            updateOverlayRunning({
+              phaseIndex: 3,
+              taskFrac: 0.86,
+              capFrac: 0.96,
+              subtitle: `已解析 ${page.rows.length} 场考试，正在写入本机…`,
+              taskKind: 'exams',
+            });
             await replaceExams(term || 'current', page.rows);
             await setSetting('lastImportAt', Date.now());
             append(`考试导入 ${page.rows.length} 条`);
-            finish(true, `考试 ${page.rows.length} 条`);
+            completeTaskAndOverlay(true, `考试 ${page.rows.length} 条`, term || undefined);
           } catch (e) {
             append(`考试解析失败：${(e as Error).message}`);
-            finish(false, (e as Error).message);
+            completeTaskAndOverlay(false, (e as Error).message);
           } finally {
             setBusy(false);
           }
@@ -501,33 +659,21 @@ export default function ImportScreen() {
         (msg) => {
           setBusy(false);
           append(msg);
-          finish(false, msg);
+          completeTaskAndOverlay(false, msg);
         },
       );
       return;
     }
     setBusy(false);
-    finish(false, '未知任务');
-  }, [pending, pollResult, finish, append, navigateTo]);
+    completeTaskAndOverlay(false, '未知任务');
+  }, [pending, pollResult, completeTaskAndOverlay, append, updateOverlayRunning]);
 
-  /**
-   * 自动抓取 —— 一键导入能连续跑完的关键。
-   *
-   * 编排推进（`advance()`）只改 `pending` 与 `step`，旧实现只响应 step 做导航，
-   * 抓取永远要用户手动点「开始抓取」：于是「导入全部」第一个任务（理论课表）抓完、
-   * 跳到成绩壳页后就永久停住，进度条一直停在「正在抓取…」，用户以为卡死。
-   * 两道保护：同一个 step 只跑一次；必须确认页面真的停在该任务的目标页
-   * （会话失效被弹回认证页时不能瞎注入）。
-   */
   const maybeAutoRun = useCallback(() => {
     if (!pending || !loggedIn) return;
     if (navigatingRef.current) return;
     if (lastRunStep.current === stepRef.current) return;
     const want = targetFor(pending);
-    // 课表与上游一致只读 WebView DOM（含同源子框架），不再先请求可能返回入口页的课表接口。
-    // 已位于任意教务页时先就地扫描；没有网格时由 cells=0 分支导航到目标课表页再试。
     if (!isOnJw(urlNow.current)) {
-      // 排查用（真机日志）：页面没到位时一键导入会停在这一步，必须能看出是在等哪个页面
       console.log('[import] 等页面就位', { pending, step: stepRef.current, urlNow: urlNow.current, want });
       return;
     }
@@ -544,8 +690,6 @@ export default function ImportScreen() {
         return;
       }
       if (typeof msg.id === 'string' && msg.id.startsWith('poll')) {
-        // 只认当前这一轮 poller 的回传：上一页/上一次抓取的注入常常晚 400ms 才回来，
-        // 无条件接受会把上一页的 JSON 当作这一页结果（成绩分页条数对不上、整页重复）。
         const gen = Number(msg.id.split(':')[1]);
         if (!Number.isFinite(gen) || gen !== pollGen.current) {
           console.log('[import] 丢弃迟到的轮询回传', { got: msg.id, want: `poll:${pollGen.current}` });
@@ -573,10 +717,7 @@ export default function ImportScreen() {
             setBlank(false);
             setPageLoading(false);
             recoverRef.current = 0;
-            // 会话状态统一交给探针判定（本分支不再直接置 loggedIn）：
-            // 只看「渲染出内容」会把「会话已失效、页面显示教务登录表单」也算成已登录。
           } else if (!loggedIn && healthRound.current >= HEALTH_DELAYS.length) {
-            // 最后一轮取样仍为空才算白屏；此时自动恢复，不要求用户先看懂遮罩
             append('页面渲染为空');
             recover('页面渲染为空');
           }
@@ -586,7 +727,6 @@ export default function ImportScreen() {
         return;
       }
       if (msg.id === 'probe') {
-        // OK=已落在教务域且有会话；LOGOUT=仍是认证页/被退回登录页；UNKNOWN=其它页面不动状态
         if (msg.payload === 'OK') setLoggedIn(true);
         else if (msg.payload === 'LOGOUT') setLoggedIn(false);
         return;
@@ -598,7 +738,18 @@ export default function ImportScreen() {
           if (card) {
             await saveProfile(card);
             void refreshAcademic();
+            const label = `学籍信息（${card.name}）`;
             append(`学籍：${card.name} ${card.className}`);
+            setOverlay((prev) =>
+              prev.visible
+                ? {
+                    ...prev,
+                    extraSynced: prev.extraSynced.includes(label)
+                      ? prev.extraSynced
+                      : [...prev.extraSynced, label],
+                  }
+                : prev,
+            );
           }
         }
         return;
@@ -614,7 +765,18 @@ export default function ImportScreen() {
             if (ownerTerm) await setSetting('termStartTerm', ownerTerm);
             if (cal.totalWeeks >= 1) await setSetting('totalWeeks', cal.totalWeeks);
             void refreshAcademic();
+            const label = `官方教学周历（${cal.termStart} · 共 ${cal.totalWeeks} 周）`;
             append(`已同步官方教学周历：第 1 周周一 ${cal.termStart}（共 ${cal.totalWeeks} 周）`);
+            setOverlay((prev) =>
+              prev.visible
+                ? {
+                    ...prev,
+                    extraSynced: prev.extraSynced.includes(label)
+                      ? prev.extraSynced
+                      : [...prev.extraSynced, label],
+                  }
+                : prev,
+            );
           }
         }
         return;
@@ -629,67 +791,73 @@ export default function ImportScreen() {
         setBusy(false);
         if (msg.error) {
           append(`注入失败：${msg.error}`);
-          finish(false, msg.error);
+          completeTaskAndOverlay(false, msg.error);
           return;
         }
         let data: ScheduleExtract;
         try {
           data = JSON.parse(String(msg.payload)) as ScheduleExtract;
         } catch {
-          finish(false, '注入结果不是合法 JSON');
+          completeTaskAndOverlay(false, '注入结果不是合法 JSON');
           return;
         }
         if (!data.ok) {
-          finish(false, data.error || '页面结构可能已变');
+          completeTaskAndOverlay(false, data.error || '页面结构可能已变');
           return;
         }
+        const extractTask = pending ?? activeTaskRef.current;
         if (data.cells === 0) {
-          // 兜底解析也拿不到表格：把页面地址与学期一并打出来，便于判断是框架页还是教务改版
           console.log('[import] DOM 注入未找到课表网格', {
-            kind: pending === 'lab' ? 'lab' : 'theory',
+            kind: extractTask === 'lab' ? 'lab' : 'theory',
             url: data.url,
             term: data.term,
             items: data.items.length,
             attempt: domTry.current,
             title: data.title,
-            // 每个文档（顶层 + 子框架）的扫描结果：强智是 frameset，表格在子框架里
             frames: data.frames,
           });
-          // 把框架诊断也写进界面日志，真机拿不到 console 时靠这行定位
-        const frameText = (data.frames ?? [])
-          .map((f) => `${f.tag}=${f.cells}格/${f.rows}行`)
-          .join('，');
-        append(`文档扫描：${frameText || '无子框架'}（${data.url ?? '未知地址'}）`);
-        // 挑中的是哪张表、解析出了什么，直接写进界面日志（真机拿不到 console）
-        if (data.picked) {
-          append(`选中表格：${data.picked.tag} ${data.picked.rows}行×${data.picked.cols}列 线索${data.picked.hint}`);
-        }
-        if (data.sample) {
-          console.log('[import] 课表表格样本', data.sample.slice(0, 600));
-          append(`表格样本：${data.sample.replace(/\s+/g, ' ').slice(0, 160)}`);
-        }
-          /**
-           * 注入可能比页面渲染早一步（切到课表页后 2.5 秒就注入了，弱网下表格还没出来）。
-           * 这种情况不是「教务改版」，重试一次通常就好了 —— 先补偿重试，全部为空才判失败。
-           */
+          const frameText = (data.frames ?? [])
+            .map((f) => `${f.tag}=${f.cells}格/${f.rows}行`)
+            .join('，');
+          append(`文档扫描：${frameText || '无子框架'}（${data.url ?? '未知地址'}）`);
+          if (data.picked) {
+            append(`选中表格：${data.picked.tag} ${data.picked.rows}行×${data.picked.cols}列 线索${data.picked.hint}`);
+          }
+          if (data.sample) {
+            console.log('[import] 课表表格样本', data.sample.slice(0, 600));
+            append(`表格样本：${data.sample.replace(/\s+/g, ' ').slice(0, 160)}`);
+          }
           if (domTry.current < DOM_MAX_RETRY) {
             domTry.current += 1;
             const attempt = domTry.current;
-            const expr = pending === 'lab' ? LAB_EXTRACT_JS : SCHEDULE_EXTRACT_JS;
-            // 若在空的单独实验课表页（toXskb.do）或非课表页，第 1 次补试切到「全部课表」页，
-            // 绝不再把用户强行拉回无法加载数据的 toXskb.do。
+            const expr = extractTask === 'lab' ? LAB_EXTRACT_JS : SCHEDULE_EXTRACT_JS;
             const onEmptyToXskb = /toXskb|syjx/i.test(urlNow.current);
             const onAnySchedule = /xskb_list|kbcx|kb/i.test(urlNow.current) && !onEmptyToXskb;
             const needNav = attempt === 1 && (!onAnySchedule || onEmptyToXskb);
+            const retryFrac = 0.50 + attempt * 0.08;
             if (needNav) {
-              append(
-                onEmptyToXskb
-                  ? '单独实验课表页无数据，自动切到「全部课表」页提取…'
-                  : '当前不在课表页，切到「全部课表」页后再解析',
-              );
+              const reason = onEmptyToXskb
+                ? '单独实验课表页无数据，正自动切到「全部课表」页提取…'
+                : '正在切到「全部课表」页后重新解析…';
+              append(reason);
+              updateOverlayRunning({
+                phaseIndex: 2,
+                taskFrac: retryFrac,
+                capFrac: retryFrac + 0.1,
+                subtitle: reason,
+                taskKind: extractTask,
+              });
               navigateTo(JwUrls.ALL_SCHEDULE_PAGE, '切到全部课表页后再解析');
             } else {
-              append(`课表页还没渲染出表格，第 ${attempt} 次重试…`);
+              const waitMsg = `教务课表正在渲染中，自动第 ${attempt}/${DOM_MAX_RETRY} 次重试…`;
+              append(waitMsg);
+              updateOverlayRunning({
+                phaseIndex: 2,
+                taskFrac: retryFrac,
+                capFrac: retryFrac + 0.08,
+                subtitle: waitMsg,
+                taskKind: extractTask,
+              });
             }
             console.log('[import] 课表网格仍为空，稍后重试', {
               attempt,
@@ -701,15 +869,15 @@ export default function ImportScreen() {
             const gen = extractGen.current + 1;
             extractGen.current = gen;
             stopExtractGuard();
-            extractGuard.current = setTimeout(() => {
-              extractGuard.current = null;
-              extractGen.current += 1;
-              setBusy(false);
-              const msg = '课表页没有回传，请确认页面已停在该课表页后重试';
-              append(msg);
-              finish(false, msg);
-            },
-              // 切页要多等一会儿；只是等渲染则按短间隔补试
+            extractGuard.current = setTimeout(
+              () => {
+                extractGuard.current = null;
+                extractGen.current += 1;
+                setBusy(false);
+                const msg = '课表页没有回传，请确认页面已停在该课表页后重试';
+                append(msg);
+                completeTaskAndOverlay(false, msg);
+              },
               (needNav ? DOM_NAV_DELAY_MS : DOM_RETRY_MS) + EXTRACT_GUARD_MS,
             );
             if (domRetryTimer.current) clearTimeout(domRetryTimer.current);
@@ -719,9 +887,9 @@ export default function ImportScreen() {
             return;
           }
           append('未找到课表网格，请确认已打开全部课表页');
-          finish(
+          completeTaskAndOverlay(
             false,
-            pending === 'lab'
+            extractTask === 'lab'
               ? '当前页没有抓到课表，请点下方「全部课表」或从教务菜单打开全部课表页后再点「开始抓取」'
               : '个人课表页没有表格，请打开全部课表页后再点「开始抓取」',
           );
@@ -734,21 +902,29 @@ export default function ImportScreen() {
           term: data.term,
           url: data.url,
         });
-        const kind: Course['kind'] = pending === 'lab' ? 'lab' : 'theory';
+        const kind: Course['kind'] = extractTask === 'lab' ? 'lab' : 'theory';
         let term = '';
         let summaryLabel = '';
         try {
+          updateOverlayRunning({
+            phaseIndex: 3,
+            taskFrac: 0.80,
+            capFrac: 0.94,
+            subtitle: `已提取 ${data.items.length} 条课程记录，正在清洗并写入本机…`,
+            taskKind: pending,
+          });
           const selected = data.terms.find((item) => item.selected);
           const storedTerm = await readStoredTerm();
-          term = safeTerm(data.term || '')
-            || safeTerm(selected?.value ?? '')
-            || normalizeTerm(data.term || '')
-            || normalizeTerm(selected?.label ?? '')
-            || safeTerm(storedTerm);
+          term =
+            safeTerm(data.term || '') ||
+            safeTerm(selected?.value ?? '') ||
+            normalizeTerm(data.term || '') ||
+            normalizeTerm(selected?.label ?? '') ||
+            safeTerm(storedTerm);
           if (!term) {
             const msg = '没能识别课程所属学期，已停止导入，请先在课表页选择学期';
             append(msg);
-            finish(false, msg);
+            completeTaskAndOverlay(false, msg);
             return;
           }
           const parsedList = data.items
@@ -757,7 +933,7 @@ export default function ImportScreen() {
           const failedCount = data.items.length - parsedList.length;
           if (parsedList.length === 0) {
             append(`扫到 ${data.items.length} 条，但周次/节次解析失败`);
-            finish(false, '课程解析失败，可能教务改版');
+            completeTaskAndOverlay(false, '课程解析失败，可能教务改版');
             return;
           }
 
@@ -776,7 +952,6 @@ export default function ImportScreen() {
             await replaceCourses(term, 'lab', split.lab);
             savedParts.push(`实验课 ${split.lab.length} 门`);
           } else {
-            // 来自「全部课表 / 个人课表」：自动分离并同步入库理论课与实验课，避免单独实验课表页为空无法导入
             if (split.theory.length > 0 && (kind === 'theory' || existingTheory.length === 0)) {
               await replaceCourses(term, 'theory', split.theory);
               savedParts.push(`理论课 ${split.theory.length} 门`);
@@ -785,7 +960,6 @@ export default function ImportScreen() {
               await replaceCourses(term, 'lab', split.lab);
               savedParts.push(`实验课 ${split.lab.length} 门`);
             } else if (kind === 'lab' && split.theory.length > 0 && savedParts.length === 0) {
-              // 全部课表页中均已与已有理论课一致，也更新一遍理论课并明确提示
               await replaceCourses(term, 'theory', split.theory);
               savedParts.push(`全部课表 ${split.theory.length} 门（未见额外标注实验课）`);
             }
@@ -800,18 +974,15 @@ export default function ImportScreen() {
           summaryLabel = savedParts.join(' + ') || `${parsedList.length} 门课`;
           append(`已导入：${summaryLabel}（${term}）${skippedNote}`);
         } catch (e) {
-          // 这一整段过去裸在外面：SQLite 抛错（库被锁、磁盘满、迁移未完成）会让
-          // onMessage 这个 async 回调变成未处理的 rejection —— 进度条停在「正在抓取」，
-          // 用户既看不到失败原因，也没有任何按钮可点。
           const msg = `课表保存失败：${(e as Error).message}`;
           append(msg);
-          finish(false, msg);
+          completeTaskAndOverlay(false, msg);
           return;
         }
         // 顺带异步补学籍卡与官方教学周历（jxzl_query，直接 postMessage 回传），失败静默
         webview.current?.injectJavaScript(profileFetchPostJs());
         webview.current?.injectJavaScript(calendarFetchPostJs(term));
-        finish(true, summaryLabel);
+        completeTaskAndOverlay(true, summaryLabel, term);
         return;
       }
       if (msg.id === 'card') {
@@ -822,7 +993,7 @@ export default function ImportScreen() {
         }
       }
     },
-    [append, finish, pending, loggedIn, recover, refreshAcademic],
+    [append, completeTaskAndOverlay, pending, loggedIn, recover, refreshAcademic, updateOverlayRunning, navigateTo],
   );
 
   // 任务推进时自动切到对应教务页，并就位后自动抓取（一键导入靠它连续跑完）
@@ -834,11 +1005,6 @@ export default function ImportScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, pending, loggedIn]);
 
-  /**
-   * 多轮健康探针：1200 / 2800 / 5000ms 各探一次（相对 onLoadEnd）。
-   * 中间任一轮探到内容立刻撤销遮罩（SPA 渲染完成通常落在第 2 轮），
-   * 只有最后一轮仍是空的才认定白屏——单次探测在慢网下必然误报。
-   */
   const checkHealth = useCallback(() => {
     stopHealth();
     healthRound.current = 0;
@@ -848,11 +1014,7 @@ export default function ImportScreen() {
       healthTimer.current = setTimeout(() => {
         healthRound.current = round + 1;
         webview.current?.injectJavaScript(bridgeJs('health', PAGE_HEALTH_JS));
-        // 会话探针跟每轮一起重探：SPA 在首轮往往还没渲染，onLoadEnd 那一次只能拿到 UNKNOWN，
-        // 用户登录成功后顶栏会一直停在「请先完成统一身份认证」。
         if (round >= 1) webview.current?.injectJavaScript(bridgeJs('probe', SESSION_PROBE_JS));
-        // 每轮顺带补一次自动抓取：onLoadEnd 与主框架回调的先后顺序在各机型不一致，
-        // 只靠那两处触发，慢网下会漏掉「页面已就位但没人开抓」。
         maybeAutoRun();
         probeAt(round + 1);
       }, delay);
@@ -866,9 +1028,33 @@ export default function ImportScreen() {
     recoverRef.current = 0;
     setPageLoading(true);
     armLoadGuard();
-    // reload() 复用同一实例，已登录的 Cookie 与内存会话都不会丢
     webview.current?.reload();
   }, [armLoadGuard]);
+
+  const handleRetryFromOverlay = useCallback(() => {
+    hapticTap();
+    const retryKind = pending ?? lastTaskKindRef.current ?? 'schedule';
+    updateOverlayRunning({
+      phaseIndex: 2,
+      taskFrac: 0.40,
+      capFrac: 0.72,
+      subtitle: '正在重新发起教务页面抓取…',
+      forceExpand: true,
+      taskKind: retryKind,
+    });
+    void runTask(retryKind);
+  }, [pending, runTask, updateOverlayRunning]);
+
+  const handleOverlayDoneAction = useCallback(() => {
+    hapticTap();
+    const kind = overlay.taskKind;
+    setOverlay((prev) => ({ ...prev, visible: false }));
+    if (kind === 'schedule' || kind === 'lab') {
+      router.replace('/schedule');
+    } else {
+      router.back();
+    }
+  }, [overlay.taskKind, router]);
 
   if (Platform.OS === 'web') {
     return (
@@ -895,218 +1081,732 @@ export default function ImportScreen() {
           <TelegramHeader title="教务数据导入" onBack={() => router.back()} />
         </SafeAreaView>
 
-      <View style={styles.bar}>
-        <View style={styles.barLeft}>
-          <View style={[styles.dot, loggedIn ? styles.dotOn : styles.dotOff]} />
-          <Text style={styles.barText}>
-            {loggedIn ? '教务会话可用' : '请先在下方完成统一身份认证'}
-          </Text>
+        <View style={styles.bar}>
+          <View style={styles.barLeft}>
+            <View style={[styles.dot, loggedIn ? styles.dotOn : styles.dotOff]} />
+            <Text style={styles.barText}>
+              {loggedIn ? '教务会话可用' : '请先在下方完成统一身份认证'}
+            </Text>
+          </View>
+          {overlay.visible && overlay.minimized ? (
+            <Pressable
+              onPress={() => {
+                hapticTap();
+                setOverlay((prev) => ({ ...prev, minimized: false }));
+              }}
+              style={styles.miniExpandBtn}
+            >
+              <Text style={styles.miniExpandText}>
+                {overlay.status === 'running'
+                  ? `导入中 ${overlay.percent}% · 展开`
+                  : overlay.status === 'success'
+                    ? '已导入 · 查看'
+                    : '导入异常 · 查看'}
+              </Text>
+            </Pressable>
+          ) : (
+            busy && <ActivityIndicator size="small" color={colors.primary} />
+          )}
         </View>
-        {busy && <ActivityIndicator size="small" color={colors.primary} />}
-      </View>
 
-      {!!loadError && (
-        <View style={styles.errorBar}>
-          <Icon name="alert" size={16} color={colors.danger} />
-          <Text style={styles.errorText} numberOfLines={2}>
-            {loadError}
-          </Text>
-        </View>
-      )}
-
-      <View style={styles.webWrap}>
-        <WebView
-          ref={webview}
-          source={{ uri: url }}
-          userAgent={APP_UA}
-          onMessage={onMessage}
-          onLoadStart={() => {
-            setPageLoading(true);
-            armLoadGuard();
-          }}
-          onLoadEnd={() => {
-            stopLoadGuard();
-            navigatingRef.current = false;
-            setPageLoading(false);
-            webview.current?.injectJavaScript(VIEWPORT_FIX_JS);
-            webview.current?.injectJavaScript(bridgeJs('probe', SESSION_PROBE_JS));
-            checkHealth();
-            maybeAutoRun();
-          }}
-          onError={(e) => {
-            stopLoadGuard();
-            setPageLoading(false);
-            const desc = e.nativeEvent?.description || '页面加载失败';
-            setLoadError(desc);
-            append(`加载失败：${desc}`);
-            // 主框架加载失败（DNS/连接被重置/证书）不会自己好，直接走自动恢复
-            recover(`加载失败：${desc}`);
-          }}
-          onHttpError={(e) => {
-            const code = e.nativeEvent?.statusCode ?? 0;
-            if (code >= 400) {
-              setLoadError(`服务器返回 HTTP ${code}`);
-              append(`HTTP ${code}`);
-            }
-          }}
-          onNavigationStateChange={(nav) => {
-            // 主框架提交后的实际地址：自动抓取靠它确认「已经停在任务对应的教务页」。
-            // 不能挂在 onShouldStartLoadWithRequest 上——强智首页是 frameset，
-            // Android 那条回调对子框架也会触发（isTopFrame 恒为 true），
-            // 记下来的会是 leftMenu/xsMain 这类子页地址，目标页永远判不相等。
-            if (nav.loading) return;
-            navigatingRef.current = false;
-            urlNow.current = nav.url;
-            maybeAutoRun();
-          }}
-          onShouldStartLoadWithRequest={(req) => {
-            // 只拦「非网页」协议（tel: / mailto: / intent: / 各类 App scheme）。
-            // 旧实现把所有非 hutb 域名一并 block，统一认证一跳外部域就白屏。
-            if (!/^(https?:|about:)/i.test(req.url)) {
-              Linking.openURL(req.url).catch(() => append('无法打开外部链接'));
-              return false;
-            }
-            // 这里不能再凭域名置 loggedIn：会话失效时教务对任意 .do 端点返回的登录页
-            // 地址依旧在 jwgl 域内，一旦提前置成「已登录」，编排会立刻往任务页跳、
-            // 又被认证页弹回，用户看到的就是「按钮点了乱跳」。
-            // 会话状态一律只看 SESSION_PROBE_JS 的结论。
-            return true;
-          }}
-          onRenderProcessGone={(e) => {
-            // Android 渲染进程被系统回收：WebView 会变成白板，只能重建实例
-            console.warn('[import] 渲染进程被回收', e.nativeEvent);
-            setBlank(true);
-            append('渲染进程被系统回收，请点重新加载');
-          }}
-          onContentProcessDidTerminate={() => {
-            // iOS 同理：WebContent 进程终止后页面空白
-            console.warn('[import] WebContent 进程终止');
-            setBlank(true);
-          }}
-          // 关键：MIUI 等机型硬件加速下会出现「DOM 正常但整页纯白」，
-          // 上游 JwImportScreen 用 LAYER_TYPE_SOFTWARE 解决，这里对应 software。
-          androidLayerType="software"
-          mixedContentMode="always"
-          scalesPageToFit
-          textZoom={100}
-          setBuiltInZoomControls
-          setDisplayZoomControls={false}
-          javaScriptEnabled
-          domStorageEnabled
-          sharedCookiesEnabled
-          thirdPartyCookiesEnabled
-          cacheEnabled
-          mediaPlaybackRequiresUserAction={false}
-          setSupportMultipleWindows={false}
-          style={styles.web}
-        />
-
-        {pageLoading && !blank && (
-          <View style={styles.loading} pointerEvents="none">
-            <ActivityIndicator size="large" color={colors.primary} />
-            <Text style={styles.loadingText}>正在打开统一身份认证…</Text>
+        {!!loadError && (
+          <View style={styles.errorBar}>
+            <Icon name="alert" size={16} color={colors.danger} />
+            <Text style={styles.errorText} numberOfLines={2}>
+              {loadError}
+            </Text>
           </View>
         )}
 
-        {blank && (
-          <View style={styles.overlay}>
-            <View style={styles.overlayCard}>
-              <Icon name="alert" size={22} color={colors.warn} />
-              <Text style={styles.overlayTitle}>认证页面没有渲染出来</Text>
-              <Text style={styles.overlayDesc}>
-                已自动重试 {MAX_RECOVER} 次仍未渲染，通常是网络中断或认证网关繁忙。
-                点「重新加载」会保留已登录的会话 Cookie 再拉一次；也可以从教务入口重新进认证。
-              </Text>
-              <View style={styles.overlayActions}>
-                <Pressable onPress={reload} style={[styles.btn, styles.btnPrimary]}>
-                  <Text style={[styles.btnText, styles.btnTextPrimary]}>重新加载</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => {
-                    recoverRef.current = 0;
-                    loadUrl(JwUrls.JW_ENTRY);
-                    append('从教务入口重新进认证');
-                  }}
-                  style={[styles.btn, styles.overlayBtn]}
-                >
-                  <Text style={styles.btnText}>走教务入口</Text>
-                </Pressable>
+        <View style={styles.webWrap}>
+          <WebView
+            ref={webview}
+            source={{ uri: url }}
+            userAgent={APP_UA}
+            onMessage={onMessage}
+            onLoadStart={() => {
+              setPageLoading(true);
+              armLoadGuard();
+            }}
+            onLoadEnd={() => {
+              stopLoadGuard();
+              navigatingRef.current = false;
+              setPageLoading(false);
+              webview.current?.injectJavaScript(VIEWPORT_FIX_JS);
+              webview.current?.injectJavaScript(bridgeJs('probe', SESSION_PROBE_JS));
+              if (loggedIn && pending && isOnJw(urlNow.current)) {
+                updateOverlayRunning({
+                  phaseIndex: 1,
+                  taskFrac: 0.34,
+                  capFrac: 0.48,
+                  subtitle: '目标页面加载完成，准备自动提取数据…',
+                  taskKind: pending,
+                });
+              }
+              checkHealth();
+              maybeAutoRun();
+            }}
+            onError={(e) => {
+              stopLoadGuard();
+              setPageLoading(false);
+              const desc = e.nativeEvent?.description || '页面加载失败';
+              setLoadError(desc);
+              append(`加载失败：${desc}`);
+              recover(`加载失败：${desc}`);
+            }}
+            onHttpError={(e) => {
+              const code = e.nativeEvent?.statusCode ?? 0;
+              if (code >= 400) {
+                setLoadError(`服务器返回 HTTP ${code}`);
+                append(`HTTP ${code}`);
+              }
+            }}
+            onNavigationStateChange={(nav) => {
+              if (nav.loading) return;
+              navigatingRef.current = false;
+              urlNow.current = nav.url;
+              maybeAutoRun();
+            }}
+            onShouldStartLoadWithRequest={(req) => {
+              if (!/^(https?:|about:)/i.test(req.url)) {
+                Linking.openURL(req.url).catch(() => append('无法打开外部链接'));
+                return false;
+              }
+              return true;
+            }}
+            onRenderProcessGone={(e) => {
+              console.warn('[import] 渲染进程被回收', e.nativeEvent);
+              setBlank(true);
+              append('渲染进程被系统回收，请点重新加载');
+            }}
+            onContentProcessDidTerminate={() => {
+              console.warn('[import] WebContent 进程终止');
+              setBlank(true);
+            }}
+            androidLayerType="software"
+            mixedContentMode="always"
+            scalesPageToFit
+            textZoom={100}
+            setBuiltInZoomControls
+            setDisplayZoomControls={false}
+            javaScriptEnabled
+            domStorageEnabled
+            sharedCookiesEnabled
+            thirdPartyCookiesEnabled
+            cacheEnabled
+            mediaPlaybackRequiresUserAction={false}
+            setSupportMultipleWindows={false}
+            style={styles.web}
+          />
+
+          {pageLoading && !blank && !overlay.visible && (
+            <View style={styles.loading} pointerEvents="none">
+              <ActivityIndicator size="large" color={colors.primary} />
+              <Text style={styles.loadingText}>正在打开统一身份认证…</Text>
+            </View>
+          )}
+
+          {blank && (
+            <View style={styles.overlay}>
+              <View style={styles.overlayCard}>
+                <Icon name="alert" size={22} color={colors.warn} />
+                <Text style={styles.overlayTitle}>认证页面没有渲染出来</Text>
+                <Text style={styles.overlayDesc}>
+                  已自动重试 {MAX_RECOVER} 次仍未渲染，通常是网络中断或认证网关繁忙。
+                  点「重新加载」会保留已登录的会话 Cookie 再拉一次；也可以从教务入口重新进认证。
+                </Text>
+                <View style={styles.overlayActions}>
+                  <Pressable onPress={reload} style={[styles.btn, styles.btnPrimary]}>
+                    <Text style={[styles.btnText, styles.btnTextPrimary]}>重新加载</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      recoverRef.current = 0;
+                      loadUrl(JwUrls.JW_ENTRY);
+                      append('从教务入口重新进认证');
+                    }}
+                    style={[styles.btn, styles.overlayBtn]}
+                  >
+                    <Text style={styles.btnText}>走教务入口</Text>
+                  </Pressable>
+                </View>
               </View>
             </View>
-          </View>
-        )}
-      </View>
+          )}
 
-      <SafeAreaView edges={['bottom']}>
-        <View style={styles.toolbar}>
-          {/*
-           * 工具条只放「能顶层直连」的地址。
-           * 教务主页（xsMainV.htmlx）与成绩查询（cjcx_frm）都是强智的 frameset 壳页，
-           * 顶层直接 GET 会被判「非法访问」—— 它们只能由教务内部菜单拼出来，
-           * 所以这两个按钮改成回教务入口，让教务自己渲染框架。
-           */}
-          <ToolButton label="教务主页" onPress={() => navigateTo(JwUrls.JW_ENTRY)} />
-          <ToolButton
-            label="全部课表"
-            onPress={() => {
-              append('打开全部课表页');
-              if (isOnJw(urlNow.current)) {
-                webview.current?.injectJavaScript(openMenuScheduleJs('all', JwUrls.ALL_SCHEDULE_PAGE));
-              } else {
-                navigateTo(JwUrls.ALL_SCHEDULE_PAGE);
-              }
-            }}
-          />
-          <ToolButton
-            label="实验课表"
-            onPress={() => {
-              append('打开实验课表页');
-              if (isOnJw(urlNow.current)) {
-                webview.current?.injectJavaScript(openMenuScheduleJs('lab', JwUrls.LAB_SCHEDULE_PAGE));
-              } else {
-                navigateTo(JwUrls.LAB_SCHEDULE_PAGE);
-              }
-            }}
-          />
-          <ToolButton label="考试安排" onPress={() => navigateTo(JwUrls.EXAM_PAGE)} />
+          {/* 收起态顶部悬浮实时进度胶囊（不挡网页，点击即可恢复完整弹窗） */}
+          {overlay.visible && overlay.minimized && (
+            <ImportMinimizedPill
+              overlay={overlay}
+              colors={colors}
+              isDark={isDark}
+              isLiquidGlass={isLiquidGlass}
+              onExpand={() => {
+                hapticTap();
+                setOverlay((prev) => ({ ...prev, minimized: false }));
+              }}
+            />
+          )}
         </View>
-        <View style={styles.actions}>
-          <SpringPressable onPress={gotoTarget} scaleTo={0.96} style={styles.btn}>
-            <Text style={styles.btnText}>
-              {pending === 'lab' || pending === 'schedule' ? '已登录 · 跳到全部课表' : `已登录 · 跳到${pending ?? '教务'}页`}
-            </Text>
-          </SpringPressable>
-          <SpringPressable
-            onPress={runTask}
-            disabled={!pending || busy}
-            scaleTo={0.96}
-            style={[styles.btn, styles.btnPrimary, (!pending || busy) && styles.btnDisabled]}
-          >
-            <Text style={[styles.btnText, styles.btnTextPrimary]}>开始抓取</Text>
-          </SpringPressable>
-        </View>
-        {log.length > 0 && (
-          <View style={styles.log}>
-            {log.slice(0, 3).map((line, i) => (
-              <Text key={i} style={styles.logText} numberOfLines={1}>
-                {line}
-              </Text>
-            ))}
+
+        <SafeAreaView edges={['bottom']}>
+          <View style={styles.toolbar}>
+            <ToolButton label="教务主页" onPress={() => navigateTo(JwUrls.JW_ENTRY)} />
+            <ToolButton
+              label="全部课表"
+              onPress={() => {
+                append('打开全部课表页');
+                if (isOnJw(urlNow.current)) {
+                  webview.current?.injectJavaScript(openMenuScheduleJs('all', JwUrls.ALL_SCHEDULE_PAGE));
+                } else {
+                  navigateTo(JwUrls.ALL_SCHEDULE_PAGE);
+                }
+              }}
+            />
+            <ToolButton
+              label="实验课表"
+              onPress={() => {
+                append('打开实验课表页');
+                if (isOnJw(urlNow.current)) {
+                  webview.current?.injectJavaScript(openMenuScheduleJs('lab', JwUrls.LAB_SCHEDULE_PAGE));
+                } else {
+                  navigateTo(JwUrls.LAB_SCHEDULE_PAGE);
+                }
+              }}
+            />
+            <ToolButton label="考试安排" onPress={() => navigateTo(JwUrls.EXAM_PAGE)} />
           </View>
-        )}
-        {!!progress.detail && <Text style={styles.hint}>{progress.detail}</Text>}
-        <Text style={styles.disclaimer}>
-          {SCHOOL.name}教务 · 非官方应用 · 数据仅存本机
-        </Text>
-      </SafeAreaView>
+          <View style={styles.actions}>
+            <SpringPressable onPress={gotoTarget} scaleTo={0.96} style={styles.btn}>
+              <Text style={styles.btnText}>
+                {pending === 'lab' || pending === 'schedule' ? '已登录 · 跳到全部课表' : `已登录 · 跳到${pending ?? '教务'}页`}
+              </Text>
+            </SpringPressable>
+            <SpringPressable
+              onPress={() => {
+                const manualKind = pending ?? lastTaskKindRef.current;
+                if (!manualKind || busy) return;
+                updateOverlayRunning({
+                  phaseIndex: 2,
+                  taskFrac: 0.42,
+                  capFrac: 0.72,
+                  subtitle: '正在手动发起当前页面抓取…',
+                  forceExpand: true,
+                  taskKind: manualKind,
+                });
+                void runTask(manualKind);
+              }}
+              disabled={(!pending && !lastTaskKindRef.current) || busy}
+              scaleTo={0.96}
+              style={[styles.btn, styles.btnPrimary, ((!pending && !lastTaskKindRef.current) || busy) && styles.btnDisabled]}
+            >
+              <Text style={[styles.btnText, styles.btnTextPrimary]}>开始抓取</Text>
+            </SpringPressable>
+          </View>
+          {log.length > 0 && (
+            <View style={styles.log}>
+              {log.slice(0, 3).map((line, i) => (
+                <Text key={i} style={styles.logText} numberOfLines={1}>
+                  {line}
+                </Text>
+              ))}
+            </View>
+          )}
+          {!!progress.detail && <Text style={styles.hint}>{progress.detail}</Text>}
+          <Text style={styles.disclaimer}>
+            {SCHOOL.name}教务 · 非官方应用 · 数据仅存本机
+          </Text>
+        </SafeAreaView>
+
+        {/* 流畅实时导入进度弹窗：纯原生驱动进度条 + 流光扫光 + 四步里程碑 + 实时日志 */}
+        <ImportProgressOverlay
+          overlay={overlay}
+          logs={log}
+          colors={colors}
+          isDark={isDark}
+          isLiquidGlass={isLiquidGlass}
+          onMinimize={() => {
+            hapticTap();
+            setOverlay((prev) => ({ ...prev, minimized: true }));
+          }}
+          onDismiss={() => {
+            hapticTap();
+            setOverlay((prev) => ({ ...prev, visible: false }));
+          }}
+          onDoneAction={handleOverlayDoneAction}
+          onRetry={handleRetryFromOverlay}
+        />
       </View>
     </TelegramSubPage>
   );
 }
 
+/** 收起态悬浮迷你进度条胶囊 */
+function ImportMinimizedPill({
+  overlay,
+  colors,
+  isDark,
+  isLiquidGlass,
+  onExpand,
+}: {
+  overlay: ImportOverlayState;
+  colors: ThemeColors;
+  isDark: boolean;
+  isLiquidGlass: boolean;
+  onExpand: () => void;
+}) {
+  const accent =
+    overlay.status === 'success'
+      ? colors.success
+      : overlay.status === 'error'
+        ? colors.danger
+        : colors.primary;
+
+  const pillInner = (
+    <View style={overlayStyles.miniRow}>
+      {overlay.status === 'running' ? (
+        <ActivityIndicator size="small" color={accent} />
+      ) : (
+        <View style={[overlayStyles.miniIconBadge, { backgroundColor: accent }]}>
+          <Icon name={overlay.status === 'success' ? 'check' : 'alert'} size={13} color="#FFFFFF" strokeWidth={2.4} />
+        </View>
+      )}
+      <View style={overlayStyles.miniBody}>
+        <Text style={[overlayStyles.miniTitle, { color: colors.ink }]} numberOfLines={1}>
+          {overlay.title} · {overlay.percent}%
+        </Text>
+        <Text style={[overlayStyles.miniSub, { color: colors.muted }]} numberOfLines={1}>
+          {overlay.subtitle}
+        </Text>
+      </View>
+      <View style={[overlayStyles.miniChip, { backgroundColor: colors.primarySoft }]}>
+        <Text style={[overlayStyles.miniChipText, { color: colors.primary }]}>展开</Text>
+      </View>
+    </View>
+  );
+
+  return (
+    <Pressable onPress={onExpand} style={overlayStyles.miniWrap} accessibilityLabel="展开导入进度弹窗">
+      {isLiquidGlass ? (
+        <LiquidGlass variant="modal" backdrop="ambient" cornerRadius={20} style={overlayStyles.miniGlass}>
+          {pillInner}
+        </LiquidGlass>
+      ) : (
+        <View
+          style={[
+            overlayStyles.miniSolid,
+            {
+              backgroundColor: isDark ? 'rgba(28, 28, 32, 0.96)' : 'rgba(255, 255, 255, 0.97)',
+              borderColor: colors.lineStrong,
+            },
+          ]}
+        >
+          {pillInner}
+        </View>
+      )}
+    </Pressable>
+  );
+}
+
+/**
+ * 教务课表抓取流畅实时进度条弹窗（纯原生驱动 120fps）：
+ *  - 进度条填充与流光扫光均使用 `useNativeDriver: true` 的 `translateX`，绝不触发 JS 线程每帧重排；
+ *  - 居中偏上人体工学摆放，进度百分比、四步状态流、当前说明与实时日志一目了然；
+ *  - 支持随时点击「看网页」收起成顶部迷你条，成功/失败后一键查看课表或立即重试。
+ */
+function ImportProgressOverlay({
+  overlay,
+  logs,
+  colors,
+  isDark,
+  isLiquidGlass,
+  onMinimize,
+  onDismiss,
+  onDoneAction,
+  onRetry,
+}: {
+  overlay: ImportOverlayState;
+  logs: string[];
+  colors: ThemeColors;
+  isDark: boolean;
+  isLiquidGlass: boolean;
+  onMinimize: () => void;
+  onDismiss: () => void;
+  onDoneAction: () => void;
+  onRetry: () => void;
+}) {
+  const showModal = overlay.visible && !overlay.minimized;
+  const [rendered, setRendered] = useState(showModal);
+  const [trackW, setTrackW] = useState(0);
+
+  const backdropOpacity = useRef(new Animated.Value(0)).current;
+  const cardScale = useRef(new Animated.Value(0.93)).current;
+  const cardTranslateY = useRef(new Animated.Value(18)).current;
+  const barProgress = useRef(new Animated.Value(0)).current;
+  const shimmerAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (showModal) {
+      setRendered(true);
+      Animated.parallel([
+        Animated.timing(backdropOpacity, {
+          toValue: 1,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.spring(cardScale, {
+          toValue: 1,
+          stiffness: 360,
+          damping: 26,
+          mass: 0.78,
+          useNativeDriver: true,
+        }),
+        Animated.spring(cardTranslateY, {
+          toValue: 0,
+          stiffness: 340,
+          damping: 26,
+          mass: 0.8,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    } else if (rendered) {
+      Animated.parallel([
+        Animated.timing(backdropOpacity, {
+          toValue: 0,
+          duration: 145,
+          easing: Easing.in(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(cardScale, {
+          toValue: 0.94,
+          duration: 145,
+          easing: Easing.in(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(cardTranslateY, {
+          toValue: 14,
+          duration: 145,
+          easing: Easing.in(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        if (finished) setRendered(false);
+      });
+    }
+  }, [showModal, rendered, backdropOpacity, cardScale, cardTranslateY]);
+
+  useEffect(() => {
+    const target = Math.max(0, Math.min(1, overlay.percent / 100));
+    Animated.timing(barProgress, {
+      toValue: target,
+      duration: overlay.status === 'success' ? 280 : 360,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [barProgress, overlay.percent, overlay.status]);
+
+  useEffect(() => {
+    if (!showModal || overlay.status !== 'running') {
+      shimmerAnim.stopAnimation();
+      return undefined;
+    }
+    shimmerAnim.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(shimmerAnim, {
+        toValue: 1,
+        duration: 1350,
+        easing: Easing.inOut(Easing.quad),
+        useNativeDriver: true,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [shimmerAnim, showModal, overlay.status]);
+
+  const onTrackLayout = useCallback((e: LayoutChangeEvent) => {
+    const w = e.nativeEvent.layout.width;
+    if (w > 0 && Math.abs(w - trackW) > 1) setTrackW(w);
+  }, [trackW]);
+
+  if (!rendered) return null;
+
+  const accent =
+    overlay.status === 'success'
+      ? colors.success
+      : overlay.status === 'error'
+        ? colors.danger
+        : colors.primary;
+  const accentSoft =
+    overlay.status === 'success'
+      ? colors.successSoft
+      : overlay.status === 'error'
+        ? colors.dangerSoft
+        : colors.primarySoft;
+
+  const fillTranslateX = barProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-Math.max(trackW, 1), 0],
+    extrapolate: 'clamp',
+  });
+  const shimmerTranslateX = shimmerAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-90, Math.max(trackW, 240) + 90],
+  });
+
+  const doneLabel =
+    overlay.taskKind === 'schedule' || overlay.taskKind === 'lab' ? '立即查看课表' : '返回查看数据';
+
+  const cardBody = (
+    <View style={overlayStyles.cardInner}>
+      {/* 顶部标题行 + 百分比大号数字 + 收起按钮 */}
+      <View style={overlayStyles.headRow}>
+        <View style={[overlayStyles.statusIcon, { backgroundColor: accentSoft }]}>
+          {overlay.status === 'running' ? (
+            <ActivityIndicator size="small" color={accent} />
+          ) : (
+            <Icon
+              name={overlay.status === 'success' ? 'check' : 'alert'}
+              size={20}
+              color={accent}
+              strokeWidth={2.3}
+            />
+          )}
+        </View>
+        <View style={overlayStyles.headTextWrap}>
+          <Text style={[overlayStyles.title, { color: colors.ink }]} numberOfLines={1}>
+            {overlay.title}
+          </Text>
+          <Text style={[overlayStyles.subtitle, { color: colors.muted }]} numberOfLines={2}>
+            {overlay.subtitle}
+          </Text>
+        </View>
+        {overlay.status === 'running' && (
+          <Pressable
+            onPress={onMinimize}
+            hitSlop={8}
+            style={[overlayStyles.hideBtn, { backgroundColor: colors.surfaceAlt }]}
+          >
+            <Text style={[overlayStyles.hideBtnText, { color: colors.inkSoft }]}>看网页</Text>
+          </Pressable>
+        )}
+      </View>
+
+      {/* 流畅原生驱动实时进度条 + 百分比 */}
+      <View style={overlayStyles.meterBlock}>
+        <View style={overlayStyles.meterHead}>
+          <Text style={[overlayStyles.meterStageText, { color: accent }]}>
+            {overlay.status === 'success'
+              ? '全部写入完成'
+              : overlay.status === 'error'
+                ? '抓取中断'
+                : IMPORT_PHASE_LABELS[overlay.phaseIndex]}
+          </Text>
+          <Text style={[overlayStyles.percentText, { color: colors.ink }]}>
+            {overlay.percent}%
+          </Text>
+        </View>
+
+        <View
+          onLayout={onTrackLayout}
+          style={[
+            overlayStyles.track,
+            {
+              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.11)' : 'rgba(15, 23, 42, 0.08)',
+            },
+          ]}
+        >
+          {trackW > 0 && (
+            <Animated.View
+              style={[
+                overlayStyles.fill,
+                {
+                  width: trackW,
+                  backgroundColor: accent,
+                  transform: [{ translateX: fillTranslateX }],
+                },
+              ]}
+            >
+              {overlay.status === 'running' && (
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    overlayStyles.shimmer,
+                    { transform: [{ translateX: shimmerTranslateX }] },
+                  ]}
+                />
+              )}
+            </Animated.View>
+          )}
+        </View>
+
+        {/* 四步里程碑指示条 */}
+        <View style={overlayStyles.stepsRow}>
+          {IMPORT_PHASE_LABELS.map((label, idx) => {
+            const done = overlay.status === 'success' || idx < overlay.phaseIndex;
+            const current = overlay.status === 'running' && idx === overlay.phaseIndex;
+            return (
+              <View key={label} style={overlayStyles.stepItem}>
+                <View
+                  style={[
+                    overlayStyles.stepDot,
+                    done
+                      ? { backgroundColor: accent }
+                      : current
+                        ? { backgroundColor: accentSoft, borderWidth: 2, borderColor: accent }
+                        : { backgroundColor: colors.lineStrong },
+                  ]}
+                >
+                  {done && <Icon name="check" size={9} color="#FFFFFF" strokeWidth={2.8} />}
+                </View>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    overlayStyles.stepLabel,
+                    {
+                      color: done || current ? colors.ink : colors.faint,
+                      fontWeight: done || current ? '700' : '500',
+                    },
+                  ]}
+                >
+                  {label}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      </View>
+
+      {/* 成功摘要胶囊 */}
+      {overlay.status === 'success' && !!overlay.summary && (
+        <View style={[overlayStyles.summaryBox, { backgroundColor: colors.successSoft }]}>
+          <Icon name="check" size={16} color={colors.success} strokeWidth={2.3} />
+          <View style={overlayStyles.summaryTextWrap}>
+            <Text style={[overlayStyles.summaryTitle, { color: colors.ink }]}>
+              已导入：{overlay.summary}
+            </Text>
+            {overlay.extraSynced.length > 0 && (
+              <Text style={[overlayStyles.summaryExtra, { color: colors.muted }]}>
+                已同步：{overlay.extraSynced.join(' · ')}
+              </Text>
+            )}
+          </View>
+        </View>
+      )}
+
+      {/* 实时日志卡片（不再藏在页面最底部那一行） */}
+      {logs.length > 0 && (
+        <View
+          style={[
+            overlayStyles.logCard,
+            {
+              backgroundColor: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(15, 23, 42, 0.04)',
+              borderColor: colors.line,
+            },
+          ]}
+        >
+          <Text style={[overlayStyles.logHeader, { color: colors.faint }]}>实时抓取日志</Text>
+          {logs.slice(0, 3).map((line, i) => (
+            <Text
+              key={`${i}-${line.slice(0, 12)}`}
+              style={[
+                overlayStyles.logLine,
+                { color: i === 0 ? colors.inkSoft : colors.muted },
+              ]}
+              numberOfLines={2}
+            >
+              {line}
+            </Text>
+          ))}
+        </View>
+      )}
+
+      {/* 底部动作按钮 */}
+      {overlay.status === 'success' && (
+        <View style={overlayStyles.btnRow}>
+          <SpringPressable
+            onPress={onDismiss}
+            scaleTo={0.95}
+            style={[overlayStyles.secondaryBtn, { backgroundColor: colors.surfaceAlt }]}
+          >
+            <Text style={[overlayStyles.secondaryBtnText, { color: colors.inkSoft }]}>留在当前页</Text>
+          </SpringPressable>
+          <SpringPressable
+            onPress={onDoneAction}
+            scaleTo={0.95}
+            style={[overlayStyles.primaryBtn, { backgroundColor: colors.primary }]}
+          >
+            <Text style={overlayStyles.primaryBtnText}>{doneLabel}</Text>
+          </SpringPressable>
+        </View>
+      )}
+
+      {overlay.status === 'error' && (
+        <View style={overlayStyles.btnRow}>
+          <SpringPressable
+            onPress={onMinimize}
+            scaleTo={0.95}
+            style={[overlayStyles.secondaryBtn, { backgroundColor: colors.surfaceAlt }]}
+          >
+            <Text style={[overlayStyles.secondaryBtnText, { color: colors.inkSoft }]}>查看网页</Text>
+          </SpringPressable>
+          <SpringPressable
+            onPress={onRetry}
+            scaleTo={0.95}
+            style={[overlayStyles.primaryBtn, { backgroundColor: colors.primary }]}
+          >
+            <Text style={overlayStyles.primaryBtnText}>重试抓取</Text>
+          </SpringPressable>
+        </View>
+      )}
+    </View>
+  );
+
+  return (
+    <View style={overlayStyles.root} pointerEvents="auto">
+      <Animated.View
+        style={[
+          overlayStyles.backdrop,
+          {
+            backgroundColor: isDark ? 'rgba(0, 0, 0, 0.56)' : 'rgba(15, 23, 42, 0.36)',
+            opacity: backdropOpacity,
+          },
+        ]}
+      />
+      <Animated.View
+        style={[
+          overlayStyles.cardWrap,
+          {
+            opacity: backdropOpacity,
+            transform: [{ translateY: cardTranslateY }, { scale: cardScale }],
+          },
+        ]}
+      >
+        {isLiquidGlass ? (
+          <LiquidGlass variant="modal" backdrop="ambient" cornerRadius={28} style={overlayStyles.cardGlass}>
+            {cardBody}
+          </LiquidGlass>
+        ) : (
+          <View
+            style={[
+              overlayStyles.cardSolid,
+              {
+                backgroundColor: isDark ? 'rgba(28, 28, 32, 0.985)' : 'rgba(255, 255, 255, 0.99)',
+                borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.08)',
+              },
+            ]}
+          >
+            {cardBody}
+          </View>
+        )}
+      </Animated.View>
+    </View>
+  );
+}
+
 function ToolButton({ label, onPress }: { label: string; onPress: () => void }) {
-  const { colors } = useTheme();
-  const styles = useMemo(() => makeStyles(colors), [colors]);
+  const { colors, isDark } = useTheme();
+  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
   return (
     <SpringPressable onPress={onPress} scaleTo={0.94} style={styles.tool}>
       <Text style={styles.toolText}>{label}</Text>
@@ -1125,16 +1825,6 @@ async function readStoredTerm(): Promise<string> {
   }
 }
 
-/**
- * 校历起点跟随学期。
- *
- * 旧实现只在「从没配过 termStart」时写一次，于是下学期导入新课表后，
- * 周次仍按上学期起点算 —— 首页会显示成第 20 周、或直接判定「学期外」把当天课表清空。
- * 三种情况分开处理，避免覆盖用户手工校准过的日期：
- *  · 没配过 → 按锚点/月份推算写入，并记下归属学期；
- *  · 配过但没有归属学期（老数据，可能用户手填）→ 只补归属，不动日期；
- *  · 归属是别的学期 → 重算日期并提示，用户在「我的」里还能再微调。
- */
 async function syncCalendarForTerm(term: string, note: (line: string) => void): Promise<void> {
   try {
     const { getSetting, setSetting } = await import('@/services/store');
@@ -1158,9 +1848,269 @@ async function syncCalendarForTerm(term: string, note: (line: string) => void): 
   }
 }
 
-const makeStyles = (colors: ThemeColors) => StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.bg },
-  safe: { flex: 1, backgroundColor: colors.bg },
+const overlayStyles = StyleSheet.create({
+  root: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 60,
+    elevation: 24,
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+    paddingBottom: 42,
+  },
+  backdrop: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+  cardWrap: {
+    width: '100%',
+    borderRadius: 28,
+    shadowColor: '#000000',
+    shadowOpacity: 0.24,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: 10 },
+    elevation: 16,
+  },
+  cardGlass: {
+    borderRadius: 28,
+    overflow: 'hidden',
+  },
+  cardSolid: {
+    borderRadius: 28,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  cardInner: {
+    padding: 20,
+    gap: 16,
+  },
+  headRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  statusIcon: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headTextWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  title: {
+    fontSize: 17,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  subtitle: {
+    fontSize: 12.5,
+    marginTop: 2,
+    lineHeight: 17.5,
+  },
+  hideBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+  },
+  hideBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  meterBlock: {
+    gap: 10,
+  },
+  meterHead: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+  },
+  meterStageText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  percentText: {
+    fontSize: 22,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    letterSpacing: -0.4,
+  },
+  track: {
+    width: '100%',
+    height: 10,
+    borderRadius: 999,
+    overflow: 'hidden',
+  },
+  fill: {
+    height: '100%',
+    borderRadius: 999,
+    overflow: 'hidden',
+  },
+  shimmer: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: 68,
+    backgroundColor: 'rgba(255, 255, 255, 0.38)',
+    borderRadius: 999,
+  },
+  stepsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 2,
+  },
+  stepItem: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 5,
+  },
+  stepDot: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepLabel: {
+    fontSize: 11,
+  },
+  summaryBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    borderRadius: 16,
+  },
+  summaryTextWrap: {
+    flex: 1,
+    gap: 3,
+  },
+  summaryTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  summaryExtra: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  logCard: {
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    gap: 3,
+  },
+  logHeader: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    marginBottom: 1,
+  },
+  logLine: {
+    fontSize: 11,
+    lineHeight: 15.5,
+  },
+  btnRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 2,
+  },
+  secondaryBtn: {
+    flex: 1,
+    minHeight: 46,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+  },
+  secondaryBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  primaryBtn: {
+    flex: 1.25,
+    minHeight: 46,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+  },
+  primaryBtnText: {
+    color: '#FFFFFF',
+    fontSize: 14.5,
+    fontWeight: '700',
+  },
+  miniWrap: {
+    position: 'absolute',
+    top: 10,
+    left: 12,
+    right: 12,
+    zIndex: 30,
+    elevation: 10,
+    borderRadius: 20,
+    shadowColor: '#000000',
+    shadowOpacity: 0.16,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 4 },
+  },
+  miniGlass: {
+    borderRadius: 20,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  miniSolid: {
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  miniRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  miniIconBadge: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  miniBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  miniTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  miniSub: {
+    fontSize: 11,
+    marginTop: 1,
+  },
+  miniChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+  },
+  miniChipText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+});
+
+const makeStyles = (colors: ThemeColors, isDark: boolean) => StyleSheet.create({
+  root: { flex: 1, backgroundColor: 'transparent' },
+  safe: { flex: 1, backgroundColor: 'transparent' },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1185,6 +2135,17 @@ const makeStyles = (colors: ThemeColors) => StyleSheet.create({
   dotOn: { backgroundColor: colors.success },
   dotOff: { backgroundColor: colors.warn },
   barText: { fontSize: font.caption, color: colors.inkSoft, flexShrink: 1 },
+  miniExpandBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primarySoft,
+  },
+  miniExpandText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.primary,
+  },
   errorBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1194,8 +2155,8 @@ const makeStyles = (colors: ThemeColors) => StyleSheet.create({
     backgroundColor: colors.dangerSoft,
   },
   errorText: { flex: 1, fontSize: font.caption, color: colors.danger },
-  webWrap: { flex: 1 },
-  web: { flex: 1, backgroundColor: colors.surface },
+  webWrap: { flex: 1, position: 'relative' },
+  web: { flex: 1, backgroundColor: isDark ? '#12141C' : '#FFFFFF' },
   loading: {
     position: 'absolute',
     top: 0,
@@ -1205,7 +2166,7 @@ const makeStyles = (colors: ThemeColors) => StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.md,
-    backgroundColor: colors.surface,
+    backgroundColor: isDark ? 'rgba(18, 20, 28, 0.94)' : 'rgba(255, 255, 255, 0.94)',
   },
   loadingText: { fontSize: font.label, color: colors.muted },
   overlay: {

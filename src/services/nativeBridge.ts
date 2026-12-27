@@ -1,5 +1,5 @@
 import { Linking, NativeModules, Platform, Vibration } from 'react-native';
-import type { ThemeMode } from '@/theme';
+import { isThemeAccentId, type ThemeAccentId, type ThemeMode, type UiStyle } from '@/theme';
 
 export type HapticKind = 'tap' | 'tick' | 'longPress' | 'success' | 'warning';
 
@@ -8,8 +8,49 @@ export type WidgetKind = 'schedule';
 export interface BootCache {
   disclaimerAccepted: string;
   themeMode: ThemeMode;
+  uiStyle: UiStyle;
+  themeAccent: ThemeAccentId;
   glassEnabled: boolean;
+  glassTranslucency: number;
+  glassFrost: number;
   supportsLiquidGlass: boolean;
+}
+
+export interface NativeCourseDetailItem {
+  name: string;
+  timeText: string;
+  roomText: string;
+  teacherText: string;
+  weeksText: string;
+  isOngoing: boolean;
+  isLab: boolean;
+  isCustom: boolean;
+  barColor: string;
+  tintBgColor: string;
+}
+
+export interface NativeCourseDetailPayload {
+  headerTitle: string;
+  footerHint: string;
+  doneLabel: string;
+  cornerRadius: number;
+  colors: {
+    cardBg: string;
+    cardBorder: string;
+    backdrop: string;
+    handle: string;
+    surfaceAlt: string;
+    line: string;
+    ink: string;
+    muted: string;
+    faint: string;
+    primary: string;
+    primarySoft: string;
+    onPrimary: string;
+    teal: string;
+    tealSoft: string;
+  };
+  items: NativeCourseDetailItem[];
 }
 
 export interface PickedImage {
@@ -115,7 +156,11 @@ interface RawNativeBridge {
   getConstants?: () => Partial<{
     disclaimerAccepted: string;
     themeMode: string;
+    uiStyle: string;
+    themeAccent: string;
     glassEnabled: string;
+    glassTranslucency: string | number;
+    glassFrost: string | number;
     supportsLiquidGlass: boolean;
   }>;
   setBootPref?: (key: string, value: string) => void;
@@ -128,6 +173,9 @@ interface RawNativeBridge {
     anchorTag: number,
   ) => Promise<boolean>;
   playThemeReveal?: () => void;
+  showCourseDetail?: (payloadJson: string) => Promise<boolean>;
+  dismissCourseDetail?: () => void;
+  openAgoraActivity?: () => Promise<boolean>;
   triggerHaptic?: (kind: string) => void;
   launchShortcut?: (uri: string, pkg: string, activity: string) => Promise<string | null>;
   pinShortcut?: (id: string, name: string, uri: string, pkg: string, activity: string) => Promise<boolean>;
@@ -161,25 +209,56 @@ export function hasNativeBridge(): boolean {
   return getNative() !== null;
 }
 
+function parseGlassPercent(raw: unknown, fallback = 50): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
 export function getBootCache(): BootCache {
   try {
     const raw = getNative()?.getConstants?.();
     const tm = raw?.themeMode;
     const themeMode: ThemeMode = tm === 'light' || tm === 'dark' || tm === 'system' ? tm : 'system';
+    const uiStyle: UiStyle =
+      raw?.uiStyle === 'liquidGlass'
+        ? 'liquidGlass'
+        : raw?.uiStyle === 'telegram'
+          ? 'telegram'
+          : 'classic';
+    const themeAccent: ThemeAccentId = isThemeAccentId(raw?.themeAccent) ? raw.themeAccent : 'blue';
     const glassEnabled = raw?.glassEnabled !== '0';
+    const glassTranslucency = parseGlassPercent(raw?.glassTranslucency, 50);
+    const glassFrost = parseGlassPercent(raw?.glassFrost, 50);
     const supportsLiquidGlass = Boolean(raw?.supportsLiquidGlass);
     return {
       disclaimerAccepted: typeof raw?.disclaimerAccepted === 'string' ? raw.disclaimerAccepted : '',
       themeMode,
+      uiStyle,
+      themeAccent,
       glassEnabled,
+      glassTranslucency,
+      glassFrost,
       supportsLiquidGlass,
     };
   } catch {
-    return { disclaimerAccepted: '', themeMode: 'system', glassEnabled: true, supportsLiquidGlass: false };
+    return {
+      disclaimerAccepted: '',
+      themeMode: 'system',
+      uiStyle: 'classic',
+      themeAccent: 'blue',
+      glassEnabled: true,
+      glassTranslucency: 50,
+      glassFrost: 50,
+      supportsLiquidGlass: false,
+    };
   }
 }
 
-export function setBootPref(key: 'disclaimerAccepted' | 'themeMode' | 'glassEnabled', value: string): void {
+export function setBootPref(
+  key: 'disclaimerAccepted' | 'themeMode' | 'uiStyle' | 'themeAccent' | 'glassEnabled' | 'glassTranslucency' | 'glassFrost',
+  value: string,
+): void {
   try {
     getNative()?.setBootPref?.(key, value);
   } catch {
@@ -199,7 +278,7 @@ export async function startNativeThemeReveal(
   xDp: number,
   yDp: number,
   toDark: boolean,
-  durationMs = 680,
+  durationMs = 450,
   anchorTag = -1,
 ): Promise<boolean> {
   const native = getNative();
@@ -216,6 +295,39 @@ export function playNativeThemeReveal(): void {
     getNative()?.playThemeReveal?.();
   } catch {
     // 忽略
+  }
+}
+
+export function hasNativeCourseDetailBridge(): boolean {
+  return typeof getNative()?.showCourseDetail === 'function';
+}
+
+export async function showNativeCourseDetail(payload: NativeCourseDetailPayload): Promise<boolean> {
+  const native = getNative();
+  if (!native?.showCourseDetail) return false;
+  try {
+    return Boolean(await native.showCourseDetail(JSON.stringify(payload)));
+  } catch {
+    return false;
+  }
+}
+
+export function dismissNativeCourseDetail(): void {
+  try {
+    getNative()?.dismissCourseDetail?.();
+  } catch {
+    // 忽略
+  }
+}
+
+/** 一键直接跳转至内置的原版开源 Agora AI 界面（https://github.com/newo-ether/Agora，GPL-3.0） */
+export async function openNativeAgora(): Promise<boolean> {
+  const native = getNative();
+  if (!native?.openAgoraActivity) return false;
+  try {
+    return Boolean(await native.openAgoraActivity());
+  } catch {
+    return false;
   }
 }
 
