@@ -23,7 +23,8 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { Course, TimedCourse } from '@/types';
-import { font, radius, spacing, weekColorOverrides, type CourseSwatch, type ThemeColors } from '@/theme';
+import { courseSwatchForIndex, font, radius, spacing, type CourseSwatch, type ThemeColors } from '@/theme';
+import { courseColorForWeek } from '@/services/courseColors';
 import { useTheme } from '@/providers/ThemeProvider';
 import {
   WEEKDAY_LABELS,
@@ -37,7 +38,7 @@ import {
 import { hapticLongPress, hapticTap } from '@/services/haptics';
 import { hasNativeCourseDetailBridge, showNativeCourseDetail } from '@/services/nativeBridge';
 import { Icon } from './Icon';
-import { useOverlayPortal } from './Motion';
+import { useOverlayPortal, useReducedMotion } from './Motion';
 import { CourseActionManager, type CourseActionManagerHandle } from './ScheduleModals';
 
 const SHORT_DAYS = ['一', '二', '三', '四', '五', '六', '日'] as const;
@@ -93,7 +94,6 @@ export function isSlotOngoingNow(opts: {
 interface DetailCourseItem {
   course: Course;
   clockStr: string;
-  colorIndex: number;
   isOngoing?: boolean;
 }
 
@@ -105,12 +105,7 @@ interface CourseDetailSheetProps {
   activeWeek?: number;
 }
 
-/**
- * 纯净只读、高帧率原生驱动课程详情底部抽屉（点按课程触发）：
- *  - 彻底与编辑/调课/停课按钮解耦，杜绝点开详情时误触修改课表；
- *  - 单门课程直接渲染普通 View（免挂载 ScrollView），零 `scale` 重光栅化、零动画结束 React 重绘与离屏 FBO 抖动；
- *  - 依赖首帧布局就绪后的 `requestAnimationFrame` 启动纯 UI 线程 `translateY + opacity` 贝塞尔缓动，全程满帧跟手。
- */
+/** 点按只读详情，长按管理。非原生路径只动画位移与透明度，正文可独立滚动。 */
 let nextDetailSheetSeq = 1;
 
 const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetProps>(function CourseDetailSheet(
@@ -122,16 +117,19 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
   const { colors, coursePalette, isDark, isTelegram } = useTheme();
   const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
   const portal = useOverlayPortal();
-  const portalIdRef = useRef<string>(`course-detail-${nextDetailSheetSeq++}`);
+  const [portalId] = useState(() => `course-detail-${nextDetailSheetSeq++}`);
+  const reduced = useReducedMotion();
+  const request = useRef(0);
+  const dragY = useRef(0);
 
   const [mounted, setMounted] = useState(false);
   const [openSeq, setOpenSeq] = useState(0);
   const [items, setItems] = useState<DetailCourseItem[]>([]);
   const [sheetWeek, setSheetWeek] = useState<number>(activeWeek);
 
-  const backdrop = useRef(new Animated.Value(0)).current;
-  const cardOpacity = useRef(new Animated.Value(0)).current;
-  const sheetY = useRef(new Animated.Value(SHEET_ENTER_OFFSET_Y)).current;
+  const [backdrop] = useState(() => new Animated.Value(0));
+  const [cardOpacity] = useState(() => new Animated.Value(0));
+  const [sheetY] = useState(() => new Animated.Value(SHEET_ENTER_OFFSET_Y));
   const visibleRef = useRef(false);
   const closingRef = useRef(false);
   const rafRef = useRef<number | null>(null);
@@ -159,7 +157,7 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
       }),
       Animated.timing(sheetY, {
         toValue: 0,
-        duration: 360,
+        duration: 280,
         easing: SHEET_ENTER_EASING,
         useNativeDriver: true,
       }),
@@ -174,6 +172,11 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
     backdrop.stopAnimation();
     cardOpacity.stopAnimation();
     sheetY.stopAnimation();
+    if (reduced) {
+      closingRef.current = false;
+      setMounted(false);
+      return;
+    }
 
     Animated.parallel([
       Animated.timing(backdrop, {
@@ -189,7 +192,8 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
         useNativeDriver: true,
       }),
       Animated.timing(sheetY, {
-        toValue: SHEET_EXIT_OFFSET_Y,
+        // 手指已拖出一段距离时，退场继续向下，避免反向吸回固定终点。
+        toValue: Math.max(0, dragY.current) + SHEET_EXIT_OFFSET_Y,
         duration: 180,
         easing: SHEET_EXIT_EASING,
         useNativeDriver: true,
@@ -200,7 +204,7 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
         setMounted(false);
       }
     });
-  }, [backdrop, cancelPendingRaf, cardOpacity, sheetY]);
+  }, [backdrop, cancelPendingRaf, cardOpacity, reduced, sheetY]);
 
   useImperativeHandle(
     ref,
@@ -208,14 +212,29 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
       open: (nextItems: DetailCourseItem[], contextWeek?: number) => {
         if (nextItems.length === 0) return;
         const wk = contextWeek ?? activeWeek;
+        const id = ++request.current;
+        const openFallback = () => {
+          if (id !== request.current) return;
+          cancelPendingRaf();
+          closingRef.current = false;
+          visibleRef.current = true;
+          dragY.current = 0;
+          backdrop.setValue(reduced ? 1 : 0);
+          cardOpacity.setValue(reduced ? 1 : 0);
+          sheetY.setValue(reduced ? 0 : SHEET_ENTER_OFFSET_Y);
+          setSheetWeek(wk);
+          setItems(nextItems);
+          setMounted(true);
+          setOpenSeq((n) => n + 1);
+        };
 
-        // Android 端优先走 100% 纯原生 CourseDetailOverlay（零 React 重绘/零 Fabric/零 SVG 冷挂载，120fps 锁帧）
+        if (reduced) return openFallback();
         if (hasNativeCourseDetailBridge()) {
           const headerTitle =
             nextItems.length > 1 ? `第 ${wk} 周 · 同格 ${nextItems.length} 门课程` : `第 ${wk} 周 · 课程详情`;
           void showNativeCourseDetail({
             headerTitle,
-            footerHint: '长按课程或点课表页右上角「管理」可编辑、调课与停课',
+            footerHint: '长按课程可换色、编辑、调课或停课',
             doneLabel: '知道了',
             cornerRadius: isTelegram ? 22 : 28,
             colors: {
@@ -238,8 +257,8 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
               teal: colors.teal,
               tealSoft: colors.tealSoft,
             },
-            items: nextItems.map(({ course, clockStr, colorIndex, isOngoing }) => {
-              const palette = coursePalette[colorIndex % coursePalette.length];
+            items: nextItems.map(({ course, clockStr, isOngoing }) => {
+              const palette = courseSwatchForIndex(courseColorForWeek(course, wk), coursePalette);
               return {
                 name: course.name,
                 timeText: `${WEEKDAY_LABELS[course.day - 1] ?? ''} 第 ${course.startSection}–${course.endSection} 节${
@@ -255,32 +274,27 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
                 tintBgColor: palette.bg,
               };
             }),
+          }).then((shown) => {
+            if (!shown) openFallback();
           });
           return;
         }
-
-        cancelPendingRaf();
-        closingRef.current = false;
-        visibleRef.current = true;
-        backdrop.stopAnimation();
-        cardOpacity.stopAnimation();
-        sheetY.stopAnimation();
-        backdrop.setValue(0);
-        cardOpacity.setValue(0);
-        sheetY.setValue(SHEET_ENTER_OFFSET_Y);
-        setSheetWeek(wk);
-        setItems(nextItems);
-        setMounted(true);
-        setOpenSeq((n) => n + 1);
+        openFallback();
       },
     }),
-    [activeWeek, backdrop, cancelPendingRaf, cardOpacity, colors, coursePalette, isDark, isTelegram, sheetY],
+    [activeWeek, backdrop, cancelPendingRaf, cardOpacity, colors, coursePalette, isDark, isTelegram, reduced, sheetY],
   );
 
-  // 等待首帧原生布局提交后在下一 VSync 帧启动纯原生驱动动画，彻底避免冷挂载吞掉前 3–4 帧
+  // 首次布局提交后再进场。用户在弹层可见时切换减少动效，立即落位。
   useEffect(() => {
     if (!mounted || openSeq === 0 || !visibleRef.current) return undefined;
     cancelPendingRaf();
+    if (reduced) {
+      backdrop.setValue(1);
+      cardOpacity.setValue(1);
+      sheetY.setValue(0);
+      return;
+    }
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
       if (visibleRef.current && !closingRef.current) {
@@ -288,7 +302,7 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
       }
     });
     return cancelPendingRaf;
-  }, [cancelPendingRaf, mounted, openSeq, runEnterAnimation]);
+  }, [backdrop, cancelPendingRaf, cardOpacity, mounted, openSeq, reduced, runEnterAnimation, sheetY]);
 
   useEffect(() => {
     if (!mounted) return undefined;
@@ -300,51 +314,74 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
     return () => sub.remove();
   }, [close, mounted]);
 
-  useEffect(() => cancelPendingRaf, [cancelPendingRaf]);
+  useEffect(() => () => {
+    request.current += 1;
+    cancelPendingRaf();
+    backdrop.stopAnimation();
+    cardOpacity.stopAnimation();
+    sheetY.stopAnimation();
+  }, [backdrop, cancelPendingRaf, cardOpacity, sheetY]);
+
+  const settleDrag = useCallback(() => {
+    if (!visibleRef.current) return;
+    dragY.current = 0;
+    if (reduced) {
+      sheetY.setValue(0);
+      backdrop.setValue(1);
+      return;
+    }
+    Animated.parallel([
+      Animated.timing(sheetY, {
+        toValue: 0,
+        duration: 210,
+        easing: SHEET_ENTER_EASING,
+        useNativeDriver: true,
+      }),
+      Animated.timing(backdrop, {
+        toValue: 1,
+        duration: 170,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [backdrop, reduced, sheetY]);
 
   const panResponder = useMemo(
     () =>
       PanResponder.create({
-        onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 6 && Math.abs(g.dy) > Math.abs(g.dx) * 1.15,
+        onMoveShouldSetPanResponder: (_, g) => visibleRef.current && Math.abs(g.dy) > 6 && Math.abs(g.dy) > Math.abs(g.dx) * 1.15,
+        onPanResponderGrant: () => {
+          cancelPendingRaf();
+          cardOpacity.setValue(1);
+        },
         onPanResponderMove: (_, g) => {
-          // 向上拖曳给 Telegram BottomSheet 柔和橡皮筋阻尼，向下拖曳 1:1 丝滑跟手
+          if (!visibleRef.current) return;
           const dy = g.dy >= 0 ? g.dy : g.dy * 0.14;
+          dragY.current = dy;
           sheetY.setValue(dy);
-          if (g.dy >= 0) {
-            backdrop.setValue(Math.max(0.2, 1 - g.dy / 220));
-          }
+          backdrop.setValue(Math.max(0.2, 1 - Math.max(0, dy) / 220));
         },
         onPanResponderRelease: (_, g) => {
-          if (g.dy > 58 || g.vy > 0.52) {
+          if (g.dy > 58 || (g.dy > 10 && g.vy > 0.52)) {
             close();
           } else {
-            Animated.parallel([
-              Animated.timing(sheetY, {
-                toValue: 0,
-                duration: 210,
-                easing: SHEET_ENTER_EASING,
-                useNativeDriver: true,
-              }),
-              Animated.timing(backdrop, {
-                toValue: 1,
-                duration: 170,
-                easing: Easing.out(Easing.cubic),
-                useNativeDriver: true,
-              }),
-            ]).start();
+            settleDrag();
           }
         },
+        onPanResponderTerminate: settleDrag,
       }),
-    [backdrop, close, sheetY],
+    [backdrop, cancelPendingRaf, cardOpacity, close, settleDrag, sheetY],
   );
 
-  const maxSheetH = Math.max(300, Math.round(winHeight * 0.8));
+  const padTop = Math.max(insets.top, 12) + 8;
+  const padBottom = Math.max(insets.bottom, 12) + (winHeight >= 600 ? 40 : 8);
+  const maxSheetH = Math.max(0, Math.min(Math.round(winHeight * 0.86), winHeight - padTop - padBottom));
 
   const sheetNode = useMemo(() => {
     if (!mounted) return null;
 
-    const cards = items.map(({ course, clockStr, colorIndex, isOngoing }, idx) => {
-      const palette: CourseSwatch = coursePalette[colorIndex % coursePalette.length];
+    const cards = items.map(({ course, clockStr, isOngoing }, idx) => {
+      const palette = courseSwatchForIndex(courseColorForWeek(course, sheetWeek), coursePalette);
       return (
         <View
           key={`${course.id}-${course.name}-${idx}`}
@@ -354,8 +391,8 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
             <View style={[styles.detailSwatch, { backgroundColor: palette.bar }]} />
             <Text style={styles.detailTitle}>{course.name}</Text>
             {isOngoing && (
-              <View style={[styles.detailLiveTag, { backgroundColor: palette.bar }]}>
-                <Text style={styles.detailLiveTagText}>进行中</Text>
+              <View style={[styles.detailLiveTag, { backgroundColor: palette.fg }]}>
+                <Text style={[styles.detailLiveTagText, { color: palette.bg }]}>进行中</Text>
               </View>
             )}
             {course.kind === 'lab' && (
@@ -420,8 +457,8 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
         style={[
           styles.sheetRoot,
           {
-            paddingTop: Math.max(insets.top, 20) + 12,
-            paddingBottom: Math.max(insets.bottom, 20) + 52,
+            paddingTop: padTop,
+            paddingBottom: padBottom,
           },
         ]}
         collapsable={false}
@@ -438,10 +475,10 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
           <Pressable style={styles.fillPress} onPress={close} accessibilityLabel="关闭课程详情" />
         </Animated.View>
 
-        {/* 非 Android 回退容器：零缩放重光栅化 + GPU 硬件层纹理缓存 + EASE_OUT_QUINT 360ms 丝滑滑入 */}
         <Animated.View
           collapsable={false}
-          renderToHardwareTextureAndroid
+          accessibilityViewIsModal
+          renderToHardwareTextureAndroid={!reduced}
           style={[
             styles.sheetCard,
             {
@@ -454,7 +491,7 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
           <View {...panResponder.panHandlers} style={styles.sheetDragZone}>
             <View style={styles.sheetHandle} />
             <View style={styles.modalHead}>
-              <Text style={styles.modalTag}>
+              <Text style={styles.modalTag} numberOfLines={1} adjustsFontSizeToFit>
                 {items.length > 1 ? `第 ${sheetWeek} 周 · 同格 ${items.length} 门课程` : `第 ${sheetWeek} 周 · 课程详情`}
               </Text>
               <Pressable
@@ -468,23 +505,18 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
             </View>
           </View>
 
-          {items.length > 1 ? (
-            <ScrollView
-              style={styles.modalScroll}
-              contentContainerStyle={styles.modalScrollContent}
-              showsVerticalScrollIndicator={false}
-              bounces={false}
-            >
-              {cards}
-            </ScrollView>
-          ) : (
-            <View style={styles.modalBodySingle}>{cards}</View>
-          )}
-
-          <Text style={styles.detailFooterHint}>长按课程或点课表页右上角「管理」可编辑、调课与停课</Text>
+          <ScrollView
+            style={styles.modalScroll}
+            contentContainerStyle={styles.modalScrollContent}
+            bounces={false}
+          >
+            {cards}
+            <Text style={styles.detailFooterHint}>长按课程可换色、编辑、调课或停课</Text>
+          </ScrollView>
 
           <Pressable
             onPress={close}
+            accessibilityRole="button"
             style={({ pressed }) => [styles.modalDoneBtn, pressed && styles.pressed]}
           >
             <Text style={styles.modalDoneText}>知道了</Text>
@@ -498,8 +530,9 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
     close,
     colors,
     coursePalette,
-    insets.bottom,
-    insets.top,
+    padBottom,
+    padTop,
+    reduced,
     isDark,
     items,
     maxSheetH,
@@ -512,21 +545,19 @@ const CourseDetailSheet = forwardRef<CourseDetailSheetHandle, CourseDetailSheetP
 
   useLayoutEffect(() => {
     if (!portal) return;
-    const id = portalIdRef.current;
     if (mounted && sheetNode) {
-      portal.upsert(id, sheetNode);
+      portal.upsert(portalId, sheetNode);
     } else {
-      portal.remove(id);
+      portal.remove(portalId);
     }
-  }, [mounted, portal, sheetNode]);
+  }, [mounted, portal, portalId, sheetNode]);
 
   useLayoutEffect(() => {
     if (!portal) return undefined;
-    const id = portalIdRef.current;
     return () => {
-      portal.remove(id);
+      portal.remove(portalId);
     };
-  }, [portal]);
+  }, [portal, portalId]);
 
   if (portal) return null;
   if (!mounted) return null;
@@ -567,29 +598,91 @@ const DetailLine = React.memo(function DetailLine({
   );
 });
 
-/**
- * 单门课程卡片（今日页 / 周视图列表共用，莫兰迪柔和配色 + 进行中高亮）：
- * 采用轻量 Pressable 替代 BackdropSource 内的回弹弹簧，确保点开课程详情时不触发底部液态玻璃每帧重绘模糊。
- */
+/** 日期和节次标尺保持静止。只在切周、切日期时轻推课程内容，更新时钟和换色不触发。 */
+function useScheduleTransition(page: number) {
+  const reduced = useReducedMotion();
+  const previous = useRef(page);
+  const [offset] = useState(() => new Animated.Value(0));
+  useLayoutEffect(() => {
+    const direction = Math.sign(page - previous.current);
+    previous.current = page;
+    if (reduced || !direction) {
+      offset.setValue(0);
+      return;
+    }
+    offset.setValue(direction);
+    const motion = Animated.timing(offset, {
+      toValue: 0,
+      duration: 190,
+      easing: Easing.bezier(0.2, 0.78, 0.24, 1),
+      useNativeDriver: true,
+    });
+    motion.start();
+    return () => motion.stop();
+  }, [offset, page, reduced]);
+  return useMemo(() => ({
+    opacity: offset.interpolate({ inputRange: [-1, 0, 1], outputRange: [0.78, 1, 0.78] }),
+    transform: [{ translateX: Animated.multiply(offset, 6) }],
+  }), [offset]);
+}
+
+/** 仅在进度变化时更新，使用原生缩放避免逐帧布局。 */
+function CourseProgress({ value, color }: { value: number; color: string }) {
+  const reduced = useReducedMotion();
+  const [fraction] = useState(() => new Animated.Value(value));
+  useEffect(() => {
+    if (reduced) {
+      fraction.setValue(value);
+      return;
+    }
+    const animation = Animated.timing(fraction, {
+      toValue: value, duration: 380, easing: Easing.out(Easing.cubic), useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [fraction, reduced, value]);
+  return (
+    <Animated.View
+      style={{
+        height: '100%',
+        borderRadius: 2,
+        backgroundColor: color,
+        transformOrigin: 'left center',
+        transform: [{ scaleX: fraction }],
+      }}
+    />
+  );
+}
+
+/** 今日时间轴与课表列表共用。整行只用一个 Pressable 处理查看和长按管理。 */
 export const CourseCard = React.memo(function CourseCard({
   course,
+  activeWeek = 1,
   timeLabel,
   live,
   past,
+  next,
+  progress,
+  timeline,
   onPress,
   onLongPress,
 }: {
   course: Course;
+  activeWeek?: number;
   timeLabel?: string;
   live?: boolean;
   past?: boolean;
+  next?: boolean;
+  progress?: number;
+  timeline?: { start: string; end: string };
   onPress?: () => void;
   onLongPress?: () => void;
 }) {
-  const { colors, coursePalette, isDark, isLiquidGlass } = useTheme();
+  const { colors, coursePalette, isDark } = useTheme();
   const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
-  const palette = coursePalette[course.colorIndex % coursePalette.length];
+  const palette = courseSwatchForIndex(courseColorForWeek(course, activeWeek), coursePalette);
   const cleanRoom = (course.room || '').trim().replace(/^@+/, '');
+  const status = live ? '进行中' : next ? '下一节' : '';
   const content = (
     <View
       style={[
@@ -601,8 +694,19 @@ export const CourseCard = React.memo(function CourseCard({
     >
       <View style={styles.cardBody}>
         <View style={styles.cardTop}>
-          <Text style={[styles.cardTitle, { color: palette.fg }]} numberOfLines={1}>
+          <Text style={[styles.cardTitle, { color: palette.fg }]} numberOfLines={2}>
             {course.name}
+          </Text>
+          {!!status && (
+            <View style={[styles.statusPill, { backgroundColor: live ? palette.fg : palette.liveBg }]}>
+              <Text style={[styles.statusText, { color: live ? palette.bg : palette.fg }]}>{status}</Text>
+            </View>
+          )}
+        </View>
+        <View style={styles.cardLocation}>
+          <Icon name="location" size={14} color={palette.roomFg} />
+          <Text style={[styles.cardMeta, { color: palette.roomFg }]} numberOfLines={2}>
+            {[cleanRoom, course.teacher].filter(Boolean).join(' · ') || '未注明地点'}
           </Text>
           {course.kind === 'lab' && (
             <View style={styles.labTag}>
@@ -615,22 +719,21 @@ export const CourseCard = React.memo(function CourseCard({
             </View>
           )}
         </View>
-        <Text style={[styles.cardMeta, { color: palette.roomFg }]} numberOfLines={1}>
-          {[cleanRoom, course.teacher].filter(Boolean).join(' · ') || '未注明地点'}
-        </Text>
         {!!timeLabel && <Text style={[styles.cardTime, { color: palette.roomFg }]}>{timeLabel}</Text>}
+        {live && progress != null && (
+          <View style={[styles.progressTrack, { backgroundColor: colors.line }]}>
+            <CourseProgress color={palette.bar} value={progress} />
+          </View>
+        )}
       </View>
-      {live && (
-        <View style={[styles.liveDot, { backgroundColor: palette.bar }]}>
-          <Text style={styles.liveDotText}>进行中</Text>
-        </View>
-      )}
     </View>
   );
   if (!onPress && !onLongPress) return content;
   return (
     <Pressable
       delayLongPress={320}
+      accessibilityRole="button"
+      accessibilityHint={onLongPress ? '点按查看详情，长按换色或管理课程' : '查看课程详情'}
       onPress={
         onPress
           ? () => {
@@ -649,7 +752,20 @@ export const CourseCard = React.memo(function CourseCard({
       }
       style={({ pressed }) => pressed && styles.cardPressed}
     >
-      {content}
+      {timeline ? (
+        <View style={styles.timelineRow}>
+          <View style={styles.timelineLeft}>
+            <Text style={[styles.timelineTime, (live || next) && styles.timelineTimeLive]}>{timeline.start}</Text>
+            <Text style={styles.timelineEnd}>{timeline.end}</Text>
+          </View>
+          <View style={styles.timelineRail}>
+            <View style={styles.timelineLine} />
+            <View style={[styles.timelineMarker, { borderColor: past ? colors.lineStrong : palette.bar,
+              backgroundColor: live ? palette.bar : colors.surface }]} />
+          </View>
+          <View style={styles.timelineBody}>{content}</View>
+        </View>
+      ) : content}
     </Pressable>
   );
 });
@@ -664,9 +780,8 @@ export function DayTimeline({
   nowMin?: number;
   activeWeek?: number;
 }) {
-  const { colors, isDark } = useTheme();
-  const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
   const ref = nowMin ?? minutesOfDay(new Date());
+  const nextIndex = courses.findIndex((c) => courseState(c, ref) === 'upcoming');
   const detailRef = useRef<CourseDetailSheetHandle>(null);
   const manageRef = useRef<CourseActionManagerHandle>(null);
 
@@ -675,7 +790,7 @@ export function DayTimeline({
       const clockStr =
         c.startMin >= 0 && c.endMin >= 0 ? `${fromMinutes(c.startMin)}–${fromMinutes(c.endMin)}` : '';
       const isOngoing = courseState(c, ref) === 'live';
-      detailRef.current?.open([{ course: c, clockStr, colorIndex: c.colorIndex, isOngoing }], activeWeek);
+      detailRef.current?.open([{ course: c, clockStr, isOngoing }], activeWeek);
     },
     [activeWeek, ref],
   );
@@ -688,30 +803,27 @@ export function DayTimeline({
   );
 
   return (
-    <View>
+    <View style={{ gap: spacing.sm + 2 }}>
       {courses.map((c, i) => {
         const state = courseState(c, ref);
         const live = state === 'live';
         const past = state === 'past';
         return (
-          <View key={`${c.id}-${i}`} style={styles.timelineRow}>
-            <View style={styles.timelineLeft}>
-              <Text style={[styles.timelineTime, live && styles.timelineTimeLive]}>
-                {c.startMin >= 0 ? fromMinutes(c.startMin) : '--:--'}
-              </Text>
-              <Text style={styles.timelineTime}>{c.endMin >= 0 ? fromMinutes(c.endMin) : '--:--'}</Text>
-            </View>
-            <View style={[styles.timelineRail, live && styles.timelineRailLive]} />
-            <View style={styles.timelineBody}>
-              <CourseCard
-                course={c}
-                live={live}
-                past={past}
-                onPress={() => openCourse(c)}
-                onLongPress={() => openManage(c)}
-              />
-            </View>
-          </View>
+          <CourseCard
+            key={`${c.id}-${i}`}
+            course={c}
+            activeWeek={activeWeek}
+            live={live}
+            past={past}
+            next={i === nextIndex}
+            progress={live ? (ref - c.startMin) / (c.endMin - c.startMin) : undefined}
+            timeline={{
+              start: c.startMin >= 0 ? fromMinutes(c.startMin) : '--:--',
+              end: c.endMin >= 0 ? fromMinutes(c.endMin) : '--:--',
+            }}
+            onPress={() => openCourse(c)}
+            onLongPress={() => openManage(c)}
+          />
         );
       })}
       <CourseDetailSheet ref={detailRef} activeWeek={activeWeek} />
@@ -754,24 +866,27 @@ function groupDayCourses(dayCourses: Course[], sectionCount: number): PlacedSlot
 const GridCourseBlock = React.memo(function GridCourseBlock({
   slot,
   palette,
-  isOngoing,
+  liveCourse,
   styles,
   onSelect,
   onManage,
 }: {
   slot: PlacedSlot;
   palette: CourseSwatch;
-  isOngoing: boolean;
+  liveCourse?: Course;
   styles: ReturnType<typeof makeStyles>;
   onSelect: (courses: Course[], isOngoing: boolean) => void;
   onManage: (courses: Course[]) => void;
 }) {
-  const c = slot.primary;
+  const c = liveCourse ?? slot.primary;
+  const isOngoing = !!liveCourse;
   const top = sectionTop(slot.startSection) + 2;
   const height = Math.max(spanHeight(slot.startSection, slot.endSection) - 4, SECTION_HEIGHT - 4);
   const multi = slot.all.length > 1;
   const spanCount = Math.max(1, slot.endSection - slot.startSection + 1);
-  const nameMaxLines = spanCount >= 3 ? 7 : spanCount >= 2 ? (isOngoing ? 4 : 5) : isOngoing ? 1 : 2;
+  const nameMaxLines = spanCount >= 3 ? 7 : spanCount === 2
+    ? 5 - Number(isOngoing) - Number(multi)
+    : isOngoing || multi ? 1 : 2;
   const roomText = useMemo(() => formatGridRoom(c.room), [c.room]);
 
   const handlePress = useCallback(() => {
@@ -790,7 +905,8 @@ const GridCourseBlock = React.memo(function GridCourseBlock({
       onPress={handlePress}
       onLongPress={handleLongPress}
       accessibilityRole="button"
-      accessibilityLabel={`${c.name} ${roomText}${isOngoing ? ' 进行中' : ''}`}
+      accessibilityHint="点按查看详情，长按换色或管理课程"
+      accessibilityLabel={`${c.name} ${roomText}，${WEEKDAY_LABELS[c.day - 1]}第${c.startSection}至${c.endSection}节${isOngoing ? '，进行中' : ''}${multi ? `，同格共${slot.all.length}门` : ''}`}
       style={({ pressed }) => [
         styles.block,
         {
@@ -809,27 +925,29 @@ const GridCourseBlock = React.memo(function GridCourseBlock({
       ]}
     >
       {isOngoing && (
-        <View style={[styles.blockLivePill, { backgroundColor: palette.bar }]}>
-          <View style={styles.blockLiveDot} />
-          <Text style={styles.blockLiveText} numberOfLines={1}>
+        <View style={[styles.blockLivePill, { backgroundColor: palette.fg }]}>
+          <Text style={[styles.blockLiveText, { color: palette.bg }]} numberOfLines={1}
+            adjustsFontSizeToFit minimumFontScale={0.78} maxFontSizeMultiplier={1.1}>
             进行中
           </Text>
         </View>
       )}
-      <Text style={[styles.blockName, { color: palette.fg }]} numberOfLines={nameMaxLines}>
+      <Text style={[styles.blockName, { color: palette.fg }]} numberOfLines={nameMaxLines}
+        maxFontSizeMultiplier={1.12}>
         {c.name}
       </Text>
-      {!!roomText && (
+      {!!roomText && !(spanCount === 1 && isOngoing && multi) && (
         <Text
           style={[styles.blockRoom, { color: palette.roomFg }]}
           numberOfLines={spanCount >= 2 ? 2 : 1}
+          maxFontSizeMultiplier={1.12}
         >
           {roomText}
         </Text>
       )}
       {multi && (
-        <View style={[styles.overlapBadge, { backgroundColor: palette.bar }]}>
-          <Text style={styles.overlapBadgeText}>+{slot.all.length - 1}</Text>
+        <View style={[styles.overlapBadge, { backgroundColor: palette.fg }]}>
+          <Text style={[styles.overlapBadgeText, { color: palette.bg }]}>+{slot.all.length - 1}</Text>
         </View>
       )}
     </Pressable>
@@ -866,11 +984,11 @@ export const WeekGrid = React.memo(function WeekGrid({
   onAddAtCell?: (day: number, section: number) => void;
   onManageSlot?: (courses: Course[], week: number) => void;
 }) {
-  const { colors, coursePalette, isDark, isLiquidGlass } = useTheme();
+  const { colors, coursePalette, isDark } = useTheme();
   const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
   const detailRef = useRef<CourseDetailSheetHandle>(null);
   const fallbackManageRef = useRef<CourseActionManagerHandle>(null);
-  const colorMap = useMemo(() => weekColorOverrides(courses), [courses]);
+  const transition = useScheduleTransition(activeWeek);
 
   const handleSelectSlot = useCallback(
     (slotCourses: Course[], ongoing: boolean) => {
@@ -880,13 +998,12 @@ export const WeekGrid = React.memo(function WeekGrid({
         return {
           course,
           clockStr,
-          colorIndex: colorMap[course.name] ?? course.colorIndex,
-          isOngoing: ongoing,
+          isOngoing: ongoing && nowMin != null && nowMin >= stMin && nowMin < enMin && stMin >= 0,
         };
       });
       detailRef.current?.open(items, activeWeek);
     },
-    [activeWeek, colorMap, periods],
+    [activeWeek, nowMin, periods],
   );
 
   const handleManageSlot = useCallback(
@@ -1009,48 +1126,41 @@ export const WeekGrid = React.memo(function WeekGrid({
             const day = idx + 1;
             const slots = byDay[idx];
             const isTodayCol = isCurrentWeek && day === todayDayNum;
-            const occupiedSet = new Set<number>();
-            for (const sl of slots) {
-              for (let s = sl.startSection; s <= sl.endSection; s += 1) occupiedSet.add(s);
-            }
-
             return (
               <View key={short} style={[styles.dayCol, isTodayCol && styles.dayColToday]}>
-                {sections.map((sec) =>
-                  occupiedSet.has(sec) ? null : (
-                    <Pressable
-                      key={`empty-${day}-${sec}`}
-                      delayLongPress={320}
-                      onLongPress={() => handleEmptyLongPress(day, sec)}
-                      style={[styles.emptyCellHit, { top: sectionTop(sec), height: SECTION_HEIGHT }]}
-                    />
-                  ),
+                {/* 每列共用一层空格热区。课块之间的间隙仍按节次排除占用。 */}
+                <Pressable
+                  accessible={false}
+                  delayLongPress={320}
+                  style={StyleSheet.absoluteFill}
+                  onLongPress={({ nativeEvent }) => {
+                    const sec = Math.floor(nativeEvent.locationY / SECTION_HEIGHT) + 1;
+                    if (!(sec >= 1 && sec <= sectionCount)) return;
+                    if (slots.some((s) => sec >= s.startSection && sec <= s.endSection)) return;
+                    handleEmptyLongPress(day, sec);
+                  }}
+                />
+                {slots.length > 0 && (
+                  <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, transition]}>
+                    {slots.map((slot) => {
+                      const liveCourse = isTodayCol ? slot.all.find(({ startSection, endSection }) =>
+                        isSlotOngoingNow({ isCurrentWeek, isTodayCol, nowMin, periods, startSection, endSection }),
+                      ) : undefined;
+                      const index = courseColorForWeek(liveCourse ?? slot.primary, activeWeek);
+                      return (
+                        <GridCourseBlock
+                          key={`${slot.primary.id}-${slot.startSection}`}
+                          slot={slot}
+                          palette={courseSwatchForIndex(index, coursePalette)}
+                          liveCourse={liveCourse}
+                          styles={styles}
+                          onSelect={handleSelectSlot}
+                          onManage={handleManageSlot}
+                        />
+                      );
+                    })}
+                  </Animated.View>
                 )}
-
-                {slots.map((slot, sIdx) => {
-                  const c = slot.primary;
-                  const pIdx = colorMap[c.name] ?? c.colorIndex;
-                  const palette = coursePalette[pIdx % coursePalette.length];
-                  const ongoing = isSlotOngoingNow({
-                    isCurrentWeek,
-                    isTodayCol,
-                    nowMin,
-                    periods,
-                    startSection: slot.startSection,
-                    endSection: slot.endSection,
-                  });
-                  return (
-                    <GridCourseBlock
-                      key={`${c.id}-${c.name}-${slot.startSection}-${sIdx}`}
-                      slot={slot}
-                      palette={palette}
-                      isOngoing={ongoing}
-                      styles={styles}
-                      onSelect={handleSelectSlot}
-                      onManage={handleManageSlot}
-                    />
-                  );
-                })}
               </View>
             );
           })}
@@ -1079,13 +1189,15 @@ export function DayCourseList({
   const detailRef = useRef<CourseDetailSheetHandle>(null);
   const fallbackManageRef = useRef<CourseActionManagerHandle>(null);
   const refMin = nowMin ?? minutesOfDay(new Date());
+  const transition = useScheduleTransition(activeWeek * 7 + (courses[0]?.day ?? 1));
+  const nextIndex = isToday ? courses.findIndex((c) => courseState(c, refMin) === 'upcoming') : -1;
 
   const openCourse = useCallback(
     (c: TimedCourse) => {
       const clockStr =
         c.startMin >= 0 && c.endMin >= 0 ? `${fromMinutes(c.startMin)}–${fromMinutes(c.endMin)}` : '';
       const isOngoing = isToday && courseState(c, refMin) === 'live';
-      detailRef.current?.open([{ course: c, clockStr, colorIndex: c.colorIndex, isOngoing }], activeWeek);
+      detailRef.current?.open([{ course: c, clockStr, isOngoing }], activeWeek);
     },
     [activeWeek, isToday, refMin],
   );
@@ -1102,15 +1214,24 @@ export function DayCourseList({
   );
 
   return (
-    <View style={{ gap: spacing.sm }}>
+    <Animated.View style={[{ gap: spacing.sm }, transition]}>
       {courses.map((c, i) => {
         const live = isToday && courseState(c, refMin) === 'live';
         return (
           <CourseCard
             key={`${c.id}-${i}`}
             course={c}
+            activeWeek={activeWeek}
             live={live}
-            timeLabel={`${fromMinutes(c.startMin)}–${fromMinutes(c.endMin)}  ${weeksText(c.weeks)}`}
+            past={isToday && courseState(c, refMin) === 'past'}
+            next={i === nextIndex}
+            progress={live ? (refMin - c.startMin) / (c.endMin - c.startMin) : undefined}
+            timeLabel={[
+              c.startMin >= 0 && c.endMin >= 0
+                ? `${fromMinutes(c.startMin)}–${fromMinutes(c.endMin)}`
+                : `第 ${c.startSection}–${c.endSection} 节`,
+              weeksText(c.weeks),
+            ].filter(Boolean).join('  ·  ')}
             onPress={() => openCourse(c)}
             onLongPress={() => handleManage(c)}
           />
@@ -1118,7 +1239,7 @@ export function DayCourseList({
       })}
       <CourseDetailSheet ref={detailRef} activeWeek={activeWeek} />
       {!onManageCourse && <CourseActionManager ref={fallbackManageRef} activeWeek={activeWeek} />}
-    </View>
+    </Animated.View>
   );
 }
 
@@ -1132,7 +1253,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       borderRadius: 16,
       overflow: 'hidden',
     },
-    cardPast: { opacity: 0.56 },
+    cardPast: { opacity: 0.8 },
     cardBody: { flex: 1, paddingHorizontal: spacing.md + 2, paddingVertical: spacing.md },
     cardTop: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
     cardTitle: { flex: 1, fontSize: font.body, fontWeight: '700' },
@@ -1143,22 +1264,20 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       paddingVertical: 2,
     },
     labTagText: { fontSize: 10.5, color: colors.teal, fontWeight: '700' },
-    cardMeta: { fontSize: font.caption, marginTop: 3, fontWeight: '500' },
+    cardLocation: { marginTop: 5, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4 },
+    cardMeta: { flexGrow: 1, flexShrink: 1, fontSize: font.label, fontWeight: '500' },
     cardTime: { fontSize: font.caption, opacity: 0.82, marginTop: 3 },
-    liveDot: {
-      alignSelf: 'center',
-      marginRight: spacing.md,
-      borderRadius: radius.pill,
-      paddingHorizontal: spacing.sm + 2,
-      paddingVertical: 4,
-    },
-    liveDotText: { color: '#FFFFFF', fontSize: 10.5, fontWeight: '700' },
-    timelineRow: { flexDirection: 'row', marginBottom: spacing.sm + 2 },
-    timelineLeft: { width: 46, paddingTop: spacing.md, alignItems: 'flex-end', marginRight: spacing.sm },
-    timelineTime: { fontSize: font.caption, color: colors.faint, fontWeight: '500' },
-    timelineTimeLive: { color: colors.primary, fontWeight: '700' },
-    timelineRail: { width: 2.5, borderRadius: 2, backgroundColor: colors.lineStrong, marginRight: spacing.sm },
-    timelineRailLive: { backgroundColor: colors.primary },
+    statusPill: { borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 3 },
+    statusText: { fontSize: 11.5, fontWeight: '700' },
+    progressTrack: { height: 4, marginTop: 10, borderRadius: 2, overflow: 'hidden' },
+    timelineRow: { flexDirection: 'row', gap: spacing.sm },
+    timelineLeft: { minWidth: 44, paddingTop: spacing.md, alignItems: 'flex-end', gap: 6 },
+    timelineTime: { fontSize: 14, color: colors.inkSoft, fontWeight: '600', fontVariant: ['tabular-nums'] },
+    timelineEnd: { fontSize: font.caption, color: colors.muted, fontVariant: ['tabular-nums'] },
+    timelineTimeLive: { color: colors.onPrimarySoft, fontWeight: '700' },
+    timelineRail: { width: 10, alignItems: 'center' },
+    timelineLine: { width: 1, position: 'absolute', top: 2, bottom: 2, backgroundColor: colors.lineStrong },
+    timelineMarker: { marginTop: 16, height: 10, width: 10, borderWidth: 2, borderRadius: 5 },
     timelineBody: { flex: 1 },
 
     grid: {
@@ -1259,7 +1378,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
     railTimeSub: {
       fontSize: 9.2,
       lineHeight: 11.5,
-      color: colors.faint,
+      color: colors.muted,
       includeFontPadding: false,
     },
     colsWrap: {
@@ -1283,43 +1402,29 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
     dayColToday: {
       backgroundColor: isDark ? 'rgba(0, 145, 255, 0.065)' : 'rgba(37, 99, 235, 0.038)',
     },
-    emptyCellHit: {
-      position: 'absolute',
-      left: 0,
-      right: 0,
-    },
     block: {
       position: 'absolute',
       left: 2,
       right: 2,
       borderRadius: 10,
-      paddingHorizontal: 4.5,
+      paddingHorizontal: 3,
       paddingVertical: 5.5,
       overflow: 'hidden',
     },
     blockOngoing: {
       borderWidth: 1.5,
+      paddingHorizontal: 1.5,
       shadowOpacity: isDark ? 0.36 : 0.2,
       shadowRadius: 6,
       shadowOffset: { width: 0, height: 2 },
-      elevation: 3,
+      elevation: 0,
       zIndex: 4,
     },
     blockLivePill: {
-      flexDirection: 'row',
       alignItems: 'center',
-      alignSelf: 'flex-start',
-      gap: 3,
       borderRadius: radius.pill,
-      paddingHorizontal: 4.5,
-      paddingVertical: 1.5,
+      paddingVertical: 2,
       marginBottom: 3,
-    },
-    blockLiveDot: {
-      width: 4,
-      height: 4,
-      borderRadius: 2,
-      backgroundColor: '#FFFFFF',
     },
     blockLiveText: {
       color: '#FFFFFF',
@@ -1399,6 +1504,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       marginBottom: spacing.md,
     },
     modalTag: {
+      flexShrink: 1,
       fontSize: 15,
       fontWeight: '700',
       color: colors.muted,
@@ -1411,10 +1517,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       alignItems: 'center',
       justifyContent: 'center',
     },
-    modalBodySingle: {
-      marginBottom: spacing.sm + 2,
-    },
-    modalScroll: { marginBottom: spacing.sm + 2 },
+    modalScroll: { flexGrow: 0, flexShrink: 1, marginBottom: spacing.sm + 2 },
     modalScrollContent: { paddingBottom: 4 },
     detailCard: { gap: spacing.sm + 2 },
     detailCardNext: {
@@ -1468,10 +1571,9 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
     detailValue: { flex: 1, fontSize: font.body, fontWeight: '500', color: colors.ink, lineHeight: 20 },
     detailFooterHint: {
       fontSize: 11.5,
-      color: colors.faint,
+      color: colors.muted,
       textAlign: 'center',
-      marginTop: 2,
-      marginBottom: spacing.md,
+      marginTop: spacing.md,
     },
     modalDoneBtn: {
       minHeight: 46,

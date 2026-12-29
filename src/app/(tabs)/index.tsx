@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Image, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
+import { useRouter, useScrollToTop } from 'expo-router';
 import { font, radius, spacing, type ThemeColors } from '@/theme';
 import { useTheme } from '@/providers/ThemeProvider';
 import { CAMPUS_LABEL, SCHOOL } from '@/config/school';
 import {
   DEFAULT_HOME_PINS,
+  HOME_PIN_LIST,
   HOME_PIN_MAP,
   emitHomePins,
   normalizeHomePins,
@@ -20,20 +21,21 @@ import { useAcademicData } from '@/hooks/useAcademicData';
 import { useNow } from '@/hooks/useNow';
 import { useImport } from '@/services/importContext';
 import { DrawerMenuButton } from '@/providers/DrawerProvider';
-import { buildDaySummary, countdownDays, greeting, minutesOfDay, visibleCourses, weekOf } from '@/services/academic';
+import { buildDaySummary, countdownDays, dayStatus, greeting, minutesOfDay, visibleCourses } from '@/services/academic';
 import { DayTimeline } from '@/components/Schedule';
-import { Badge, Card, EmptyState, PrimaryButton, Section } from '@/components/ui';
+import { tabReadingInset } from '@/components/BouncyTabBar';
+import { CampusPostmark } from '@/components/CampusPostmark';
+import { Badge, Card, EmptyState, PrimaryButton, Section, TileGrid } from '@/components/ui';
 import { SpringModal, SpringPressable } from '@/components/Motion';
 import { BackdropSource, LiquidGlass } from '@/components/LiquidGlass';
 import { QuickThemeOrb } from '@/components/ThemeModeControl';
-import { FLOATING_TAB_CLEARANCE } from '@/components/BouncyTabBar';
 import { Icon } from '@/components/Icon';
 import { hapticLongPress, hapticSuccess } from '@/services/haptics';
 
-const BRAND_MARK = require('../../../assets/brand-mark.png');
-
 export default function TodayScreen() {
   const router = useRouter();
+  const scrollRef = useRef<ScrollView>(null);
+  useScrollToTop(scrollRef);
   const insets = useSafeAreaInsets();
   const data = useAcademicData();
   const { start, progress } = useImport();
@@ -43,6 +45,8 @@ export default function TodayScreen() {
 
   const [pinnedItems, setPinnedItems] = useState<HomePinKey[]>([...DEFAULT_HOME_PINS]);
   const [unpinTarget, setUnpinTarget] = useState<HomePinKey | null>(null);
+  const [addingPin, setAddingPin] = useState(false);
+  const availablePins = HOME_PIN_LIST.filter((item) => !pinnedItems.includes(item.key));
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -61,19 +65,23 @@ export default function TodayScreen() {
     };
   }, []);
 
-  const handleUnpinConfirm = useCallback(async () => {
-    if (!unpinTarget) return;
-    hapticSuccess();
-    const { next } = toggleHomePin(pinnedItems, unpinTarget);
-    setUnpinTarget(null);
-    setPinnedItems(next);
-    emitHomePins(next);
-    try {
-      await setSetting('homePinnedItems', next);
-    } catch {
-      // 忽略落盘异常
-    }
-  }, [pinnedItems, unpinTarget]);
+  const updatePin = useCallback(
+    async (key: HomePinKey, add: boolean) => {
+      setAddingPin(false);
+      setUnpinTarget(null);
+      if (pinnedItems.includes(key) === add) return;
+      hapticSuccess();
+      const { next } = toggleHomePin(pinnedItems, key);
+      setPinnedItems(next);
+      emitHomePins(next);
+      try {
+        await setSetting('homePinnedItems', next);
+      } catch {
+        // 忽略落盘异常
+      }
+    },
+    [pinnedItems],
+  );
 
   const promptUnpin = useCallback((key: HomePinKey) => {
     hapticLongPress();
@@ -101,6 +109,8 @@ export default function TodayScreen() {
     [data.courses, data.showLabCourses],
   );
   const labsHidden = data.courses.length > 0 && courses.length === 0;
+  const firstSchedule = !data.hasImportedSchedule && data.courses.length === 0;
+  const importingSchedule = progress.active && progress.task === 'schedule';
 
   const summary = useMemo(
     () =>
@@ -123,7 +133,8 @@ export default function TodayScreen() {
       .slice(0, 4);
   }, [data.exams, now]);
 
-  const week = data.termStart ? weekOf(now, data.termStart, data.totalWeeks) : summary.week;
+  const week = summary.week;
+  const status = dayStatus(summary, minutesOfDay(now));
   const dateLabel = `${now.getMonth() + 1}月${now.getDate()}日`;
   const weekdayLabel = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][now.getDay()];
 
@@ -150,64 +161,70 @@ export default function TodayScreen() {
               onPress={() => router.push('/schedule')}
               scaleTo={0.92}
               accessibilityLabel="查看本周课表"
+              hitSlop={3}
               style={styles.weekBadgeShadow}
             >
               <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={999} style={styles.weekBadge}>
                 <Text style={styles.weekValue}>{week > 0 ? `第 ${week} 周` : '周次'}</Text>
               </LiquidGlass>
             </SpringPressable>
-            <QuickThemeOrb size={42} />
+            <QuickThemeOrb size={48} />
           </View>
         </View>
 
         <ScrollView
-          contentContainerStyle={[
-            styles.scroll,
-            { paddingBottom: insets.bottom + FLOATING_TAB_CLEARANCE },
-          ]}
+          ref={scrollRef}
+          style={[styles.flex1, { marginBottom: tabReadingInset(insets.bottom) }]}
+          contentContainerStyle={styles.scroll}
+          fadingEdgeLength={{ start: 8, end: 12 }}
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.hero}>
             <View style={styles.heroMetaRow}>
-              <View style={styles.topEmblemWrap}>
-                <Image source={BRAND_MARK} style={styles.topEmblem} resizeMode="contain" />
-              </View>
+              <CampusPostmark summary={summary} campus={CAMPUS_LABEL[data.campus]} />
               <Text style={styles.heroMetaText}>
                 {dateLabel} {weekdayLabel} · {CAMPUS_LABEL[data.campus]}
               </Text>
             </View>
-            <Text style={styles.name}>{data.profile?.name || SCHOOL.appDisplayName}</Text>
+            <Text style={styles.name} accessibilityRole="header">
+              {data.profile?.name || SCHOOL.appDisplayName}
+            </Text>
             <Text style={styles.greeting}>
               {greeting(now)}
-              {data.courses.length > 0
-                ? summary.courses.length > 0
-                  ? ` · 今日 ${summary.courses.length} 节安排`
-                  : ' · 今天没课，轻松一下'
-                : ' · 欢迎回到校园课表中枢'}
+              {data.loading && !data.courses.length
+                ? ''
+                : !firstSchedule
+                  ? summary.courses.length > 0
+                    ? ` · 今天有 ${summary.courses.length} 节课`
+                    : labsHidden
+                      ? ' · 已隐藏实验课'
+                      : ' · 今天没课，轻松一下'
+                  : ' · 欢迎回到校园'}
             </Text>
           </View>
 
-          {data.courses.length === 0 && !data.loading && (
-            <Card style={styles.importCard}>
-              <Text style={styles.importTitle}>还没有课表</Text>
-              <PrimaryButton
-                label={progress.active ? '导入中…' : '导入教务课表'}
-                icon="download"
-                disabled={progress.active}
-                onPress={() => start('schedule')}
-              />
-            </Card>
-          )}
-
           <Section
             title="今日课程"
-            right={
-              data.courses.length > 0 ? (
-                <Badge label={`${summary.courses.length} 节`} tone={summary.courses.length ? 'primary' : 'neutral'} />
-              ) : undefined
-            }
+            right={status ? <Badge label={status} tone={summary.nextCourse ? 'primary' : 'neutral'} /> : undefined}
           >
-            {summary.courses.length > 0 ? (
+            {firstSchedule ? (
+              <Card style={styles.importCard}>
+                {data.loading ? (
+                  <ActivityIndicator accessibilityLabel="正在读取课表" color={colors.primary} />
+                ) : (
+                  <>
+                    <Text style={styles.importTitle}>导入后，在这里查看上课时间和教室</Text>
+                    <PrimaryButton
+                      label={importingSchedule ? '导入中…' : '导入教务课表'}
+                      icon="download"
+                      disabled={progress.active}
+                      loading={importingSchedule}
+                      onPress={() => start('schedule')}
+                    />
+                  </>
+                )}
+              </Card>
+            ) : summary.courses.length > 0 ? (
               <Card style={styles.tight}>
                 <DayTimeline courses={summary.courses} nowMin={minutesOfDay(now)} activeWeek={week || 1} />
               </Card>
@@ -215,10 +232,10 @@ export default function TodayScreen() {
               <Card style={styles.tight}>
                 <EmptyState
                   icon="coffee"
-                  title={data.courses.length === 0 ? '暂无课表' : '今天没有课'}
+                  title={labsHidden ? '暂无可见课程' : '今天没有课'}
                   desc={labsHidden ? '当前仅含实验课，可在课表页开启显示' : undefined}
-                  actionLabel={data.courses.length === 0 ? '导入课表' : undefined}
-                  onAction={data.courses.length === 0 ? () => start('schedule') : undefined}
+                  actionLabel={labsHidden ? '前往课表' : undefined}
+                  onAction={() => router.push('/schedule')}
                 />
               </Card>
             )}
@@ -230,17 +247,18 @@ export default function TodayScreen() {
                 {upcoming.map((e, i) => {
                   const days = countdownDays(e.date, now) ?? 0;
                   return (
-                    <View key={`${e.date}-${e.name}-${i}`} style={styles.examRow}>
+                    <View
+                      key={`${e.date}-${e.name}-${i}`}
+                      style={[styles.examRow, i === upcoming.length - 1 && { borderBottomWidth: 0 }]}
+                    >
                       <View style={[styles.examDay, days <= 3 && styles.examDaySoon]}>
                         <Text style={[styles.examDayNum, days <= 3 && styles.examDayNumSoon]}>
-                          {days === 0 ? '今' : `${days}d`}
+                          {days === 0 ? '今天' : days === 1 ? '明天' : `${days} 天`}
                         </Text>
                       </View>
                       <View style={styles.examBody}>
-                        <Text style={styles.examName} numberOfLines={1}>
-                          {e.name}
-                        </Text>
-                        <Text style={styles.examMeta} numberOfLines={1}>
+                        <Text style={styles.examName}>{e.name}</Text>
+                        <Text style={styles.examMeta}>
                           {e.date.slice(5)} {e.startTime}–{e.endTime} · {e.room || '待定'}
                         </Text>
                       </View>
@@ -252,7 +270,7 @@ export default function TodayScreen() {
           )}
 
           <Section title="快捷入口">
-            <View style={styles.quickGrid}>
+            <TileGrid>
               <QuickTile
                 icon="calendar"
                 label="周课表"
@@ -278,18 +296,49 @@ export default function TodayScreen() {
                   />
                 );
               })}
-            </View>
-
-            <View style={styles.syncBtnWrap}>
-              <PrimaryButton
-                icon="refresh"
-                label={progress.active ? '正在同步教务课表…' : '同步教务课表'}
-                disabled={progress.active}
-                onPress={() => start('schedule')}
-              />
-            </View>
+              {availablePins.length > 0 && (
+                <QuickTile
+                  icon="plus"
+                  label="添加快捷入口"
+                  subtitle="选择常用功能"
+                  tintBg={colors.surfaceAlt}
+                  tintFg={colors.inkSoft}
+                  onPress={() => setAddingPin(true)}
+                />
+              )}
+            </TileGrid>
           </Section>
         </ScrollView>
+
+        <SpringModal visible={addingPin} onClose={() => setAddingPin(false)}>
+          <Text accessibilityRole="header" style={styles.unpinTitle}>
+            添加快捷入口
+          </Text>
+          <Text style={styles.pinHint}>点按添加，长按首页入口可取消固定</Text>
+          <ScrollView style={{ flexShrink: 1 }}>
+            {availablePins.map(({ key, tint, icon, drawerLabel }) => {
+              const tone = pinTintOf(tint);
+              return (
+                <SpringPressable
+                  key={key}
+                  style={styles.pinOption}
+                  onPress={() => void updatePin(key, true)}
+                  accessibilityLabel={`添加${drawerLabel}`}
+                  scaleTo={0.975}
+                >
+                  <View style={[styles.quickIconBadge, { backgroundColor: tone.bg }]}>
+                    <Icon name={icon} size={20} color={tone.fg} />
+                  </View>
+                  <Text style={styles.pinName}>{drawerLabel}</Text>
+                  <Icon name="plus" size={20} color={colors.primary} />
+                </SpringPressable>
+              );
+            })}
+          </ScrollView>
+          <SpringPressable style={styles.unpinCancel} onPress={() => setAddingPin(false)}>
+            <Text style={styles.unpinCancelText}>取消</Text>
+          </SpringPressable>
+        </SpringModal>
 
         <SpringModal visible={unpinTarget !== null} onClose={() => setUnpinTarget(null)}>
           {unpinTarget && (
@@ -297,7 +346,7 @@ export default function TodayScreen() {
               <Text style={styles.unpinTitle}>{HOME_PIN_MAP[unpinTarget].drawerLabel}</Text>
               <Text style={styles.unpinDesc}>是否取消该功能在「今日」主页的固定显示？随时可在左侧边栏长按重新添加。</Text>
               <SpringPressable
-                onPress={() => void handleUnpinConfirm()}
+                onPress={() => void updatePin(unpinTarget, false)}
                 scaleTo={0.96}
                 style={styles.unpinBtn}
               >
@@ -338,24 +387,20 @@ function QuickTile({
       <SpringPressable
         onPress={onPress}
         onLongPress={onLongPress}
-        scaleTo={0.95}
-        accessibilityLabel={label}
+        accessibilityHint={onLongPress ? '长按取消固定' : undefined}
+        scaleTo={0.973}
+        accessibilityLabel={[label, subtitle].filter(Boolean).join('，')}
         style={styles.quickTile}
       >
         <View style={styles.quickTopRow}>
           <View style={[styles.quickIconBadge, { backgroundColor: tintBg ?? colors.primarySoft }]}>
             <Icon name={icon} size={21} color={tintFg} strokeWidth={2} />
           </View>
+          <Icon name="chevronRight" size={17} color={colors.muted} />
         </View>
         <View style={styles.quickTextBlock}>
-          <Text style={styles.quickLabel} numberOfLines={1}>
-            {label}
-          </Text>
-          {!!subtitle && (
-            <Text style={styles.quickSub} numberOfLines={1}>
-              {subtitle}
-            </Text>
-          )}
+          <Text style={styles.quickLabel}>{label}</Text>
+          {!!subtitle && <Text style={styles.quickSub}>{subtitle}</Text>}
         </View>
       </SpringPressable>
     </View>
@@ -371,25 +416,17 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       alignItems: 'center',
       justifyContent: 'space-between',
       paddingHorizontal: spacing.lg,
-      paddingVertical: spacing.sm + 2,
+      paddingVertical: spacing.sm,
       gap: spacing.md,
     },
     heroMetaRow: {
       flexDirection: 'row',
       alignItems: 'center',
       gap: spacing.sm,
-      marginBottom: 6,
+      marginTop: -4,
+      marginBottom: -4,
     },
-    topEmblemWrap: {
-      width: 24,
-      height: 24,
-      borderRadius: 7,
-      overflow: 'hidden',
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    topEmblem: { width: 24, height: 24 },
-    heroMetaText: { fontSize: 13, fontWeight: '600', color: colors.muted },
+    heroMetaText: { flexShrink: 1, fontSize: 13, fontWeight: '600', color: colors.muted },
     topRight: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -411,12 +448,12 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       justifyContent: 'center',
     },
     weekValue: { color: colors.primary, fontSize: 13.5, fontWeight: '700' },
-    scroll: { padding: spacing.lg, paddingTop: spacing.xs },
-    hero: { marginBottom: spacing.lg + 2, paddingHorizontal: spacing.xs },
+    scroll: { paddingHorizontal: spacing.lg, paddingTop: spacing.xs },
+    hero: { marginBottom: spacing.lg, paddingHorizontal: spacing.xs },
     greeting: { fontSize: 13.5, color: colors.muted, fontWeight: '500', marginTop: 4 },
     name: { fontSize: font.display, fontWeight: '800', color: colors.ink, letterSpacing: -0.6 },
-    importCard: { gap: spacing.md, marginBottom: spacing.xl },
-    importTitle: { fontSize: font.heading, fontWeight: '700', color: colors.ink },
+    importCard: { gap: spacing.md, marginBottom: spacing.sm },
+    importTitle: { fontSize: font.body, color: colors.inkSoft, textAlign: 'center' },
     tight: { padding: spacing.md },
     examRow: {
       flexDirection: 'row',
@@ -426,8 +463,9 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       borderColor: colors.line,
     },
     examDay: {
-      width: 40,
-      height: 40,
+      minWidth: 48,
+      minHeight: 44,
+      padding: 6,
       borderRadius: 12,
       backgroundColor: colors.primarySoft,
       alignItems: 'center',
@@ -440,26 +478,30 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
     examBody: { flex: 1 },
     examName: { fontSize: font.body, fontWeight: '600', color: colors.ink },
     examMeta: { fontSize: font.caption, color: colors.muted, marginTop: 2 },
-    quickGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.md },
-    quickCell: { width: '48%' },
+    quickCell: { flex: 1 },
+    pinHint: { color: colors.muted, fontSize: font.label, marginVertical: 10 },
+    pinOption: { minHeight: 56, flexDirection: 'row', alignItems: 'center', gap: spacing.md },
+    pinName: { flex: 1, color: colors.ink, fontSize: font.body, fontWeight: '600' },
     unpinWrap: { alignItems: 'center', gap: spacing.sm + 2 },
     unpinTitle: { fontSize: 17, fontWeight: '700', color: colors.ink },
     unpinDesc: { fontSize: 13, color: colors.muted, textAlign: 'center', lineHeight: 19, marginBottom: 4 },
     unpinBtn: {
       alignSelf: 'stretch',
-      minHeight: 46,
+      minHeight: 48,
       borderRadius: radius.pill,
       backgroundColor: colors.dangerSoft,
       alignItems: 'center',
       justifyContent: 'center',
     },
     unpinBtnText: { fontSize: 14.5, fontWeight: '700', color: colors.danger },
-    unpinCancel: { paddingVertical: 6, paddingHorizontal: 18 },
+    unpinCancel: { minHeight: 48, paddingHorizontal: 18, justifyContent: 'center', alignItems: 'center' },
     unpinCancelText: { fontSize: 13.5, fontWeight: '600', color: colors.muted },
     quickTile: {
-      minHeight: 120,
+      flexGrow: 1,
+      minHeight: 104,
       justifyContent: 'space-between',
-      padding: spacing.lg,
+      paddingHorizontal: 14,
+      paddingVertical: 12,
       borderRadius: isTelegram ? 16 : 24,
       backgroundColor: colors.surface,
       overflow: 'hidden',
@@ -471,8 +513,8 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
           : 'rgba(15, 23, 42, 0.06)',
     },
     quickIconBadge: {
-      width: 38,
-      height: 38,
+      width: 34,
+      height: 34,
       borderRadius: isTelegram ? 11 : 13,
       alignItems: 'center',
       justifyContent: 'center',
@@ -484,9 +526,8 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       minHeight: 28,
     },
     quickTextBlock: {
-      marginTop: spacing.md + 4,
+      marginTop: spacing.sm,
     },
     quickLabel: { fontSize: 17, color: colors.ink, fontWeight: '700', letterSpacing: -0.2 },
     quickSub: { fontSize: 12.5, color: colors.muted, marginTop: 3, fontWeight: '400' },
-    syncBtnWrap: { marginTop: spacing.md + 2 },
   });

@@ -1,15 +1,38 @@
 import { Linking, NativeModules, Platform, Vibration } from 'react-native';
-import { isThemeAccentId, type ThemeAccentId, type ThemeMode, type UiStyle } from '@/theme';
+import {
+  isThemeAccentId,
+  isThemeAccentSource,
+  normalizeHexColor,
+  type ThemeAccentId,
+  type ThemeAccentSource,
+  type ThemeMode,
+  type UiStyle,
+} from '@/theme';
 
 export type HapticKind = 'tap' | 'tick' | 'longPress' | 'success' | 'warning';
 
 export type WidgetKind = 'schedule';
+
+export type WallpaperAccentKind = 'monet' | 'wallpaper' | 'none';
+
+export interface WallpaperAccentInfo {
+  supported: boolean;
+  hex: string | null;
+  kind: WallpaperAccentKind;
+}
 
 export interface BootCache {
   disclaimerAccepted: string;
   themeMode: ThemeMode;
   uiStyle: UiStyle;
   themeAccent: ThemeAccentId;
+  themeAccentSource: ThemeAccentSource;
+  themeAccentCustomHex: string;
+  themeAccentRandomId: ThemeAccentId;
+  themeAccentRandomAt: number;
+  wallpaperAccentHex: string | null;
+  wallpaperAccentKind: WallpaperAccentKind;
+  supportsWallpaperColor: boolean;
   glassEnabled: boolean;
   glassTranslucency: number;
   glassFrost: number;
@@ -158,12 +181,20 @@ interface RawNativeBridge {
     themeMode: string;
     uiStyle: string;
     themeAccent: string;
+    themeAccentSource: string;
+    themeAccentCustomHex: string;
+    themeAccentRandomId: string;
+    themeAccentRandomAt: string;
+    wallpaperAccentHex: string;
+    wallpaperAccentKind: string;
+    supportsWallpaperColor: boolean;
     glassEnabled: string;
     glassTranslucency: string | number;
     glassFrost: string | number;
     supportsLiquidGlass: boolean;
   }>;
   setBootPref?: (key: string, value: string) => void;
+  getWallpaperAccentColor?: () => Promise<{ supported?: boolean; hex?: string; kind?: string }>;
   setNightMode?: (mode: string) => void;
   startThemeReveal?: (
     xDp: number,
@@ -227,6 +258,21 @@ export function getBootCache(): BootCache {
           ? 'telegram'
           : 'classic';
     const themeAccent: ThemeAccentId = isThemeAccentId(raw?.themeAccent) ? raw.themeAccent : 'blue';
+    const themeAccentSource: ThemeAccentSource = isThemeAccentSource(raw?.themeAccentSource)
+      ? raw.themeAccentSource
+      : 'preset';
+    const themeAccentCustomHex = normalizeHexColor(raw?.themeAccentCustomHex) ?? '#298ACF';
+    const themeAccentRandomId: ThemeAccentId = isThemeAccentId(raw?.themeAccentRandomId)
+      ? raw.themeAccentRandomId
+      : 'blue';
+    const randomAtNum = Number(raw?.themeAccentRandomAt);
+    const themeAccentRandomAt = Number.isFinite(randomAtNum) && randomAtNum > 0 ? randomAtNum : 0;
+    const wallpaperAccentHex = normalizeHexColor(raw?.wallpaperAccentHex);
+    const wallpaperAccentKind: WallpaperAccentKind =
+      raw?.wallpaperAccentKind === 'monet' || raw?.wallpaperAccentKind === 'wallpaper'
+        ? raw.wallpaperAccentKind
+        : 'none';
+    const supportsWallpaperColor = Boolean(raw?.supportsWallpaperColor);
     const glassEnabled = raw?.glassEnabled !== '0';
     const glassTranslucency = parseGlassPercent(raw?.glassTranslucency, 50);
     const glassFrost = parseGlassPercent(raw?.glassFrost, 50);
@@ -236,6 +282,13 @@ export function getBootCache(): BootCache {
       themeMode,
       uiStyle,
       themeAccent,
+      themeAccentSource,
+      themeAccentCustomHex,
+      themeAccentRandomId,
+      themeAccentRandomAt,
+      wallpaperAccentHex,
+      wallpaperAccentKind,
+      supportsWallpaperColor,
       glassEnabled,
       glassTranslucency,
       glassFrost,
@@ -247,6 +300,13 @@ export function getBootCache(): BootCache {
       themeMode: 'system',
       uiStyle: 'classic',
       themeAccent: 'blue',
+      themeAccentSource: 'preset',
+      themeAccentCustomHex: '#298ACF',
+      themeAccentRandomId: 'blue',
+      themeAccentRandomAt: 0,
+      wallpaperAccentHex: null,
+      wallpaperAccentKind: 'none',
+      supportsWallpaperColor: false,
       glassEnabled: true,
       glassTranslucency: 50,
       glassFrost: 50,
@@ -256,13 +316,44 @@ export function getBootCache(): BootCache {
 }
 
 export function setBootPref(
-  key: 'disclaimerAccepted' | 'themeMode' | 'uiStyle' | 'themeAccent' | 'glassEnabled' | 'glassTranslucency' | 'glassFrost',
+  key:
+    | 'disclaimerAccepted'
+    | 'themeMode'
+    | 'uiStyle'
+    | 'themeAccent'
+    | 'themeAccentSource'
+    | 'themeAccentCustomHex'
+    | 'themeAccentRandomId'
+    | 'themeAccentRandomAt'
+    | 'glassEnabled'
+    | 'glassTranslucency'
+    | 'glassFrost',
   value: string,
 ): void {
   try {
     getNative()?.setBootPref?.(key, value);
   } catch {
     // 忽略
+  }
+}
+
+/** 免权限实时读取系统桌面壁纸动态取色（Android 12+ Material You Monet / Android 8.1+ WallpaperColors） */
+export async function getNativeWallpaperAccentColor(): Promise<WallpaperAccentInfo> {
+  const native = getNative();
+  if (!native?.getWallpaperAccentColor) {
+    return { supported: false, hex: null, kind: 'none' };
+  }
+  try {
+    const res = await native.getWallpaperAccentColor();
+    const kind: WallpaperAccentKind =
+      res?.kind === 'monet' || res?.kind === 'wallpaper' ? res.kind : 'none';
+    return {
+      supported: Boolean(res?.supported),
+      hex: normalizeHexColor(res?.hex),
+      kind,
+    };
+  } catch {
+    return { supported: false, hex: null, kind: 'none' };
   }
 }
 

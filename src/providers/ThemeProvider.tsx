@@ -1,24 +1,31 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { useColorScheme } from 'react-native';
+import { AppState, useColorScheme } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import {
+  THEME_ACCENT_ROTATE_INTERVAL_MS,
   coursePaletteForTheme,
   isThemeAccentId,
+  isThemeAccentSource,
+  normalizeHexColor,
   paletteForTheme,
+  pickNextRandomAccent,
   type CourseSwatch,
   type ResolvedTheme,
   type ThemeAccentId,
+  type ThemeAccentSource,
   type ThemeColors,
   type ThemeMode,
   type UiStyle,
 } from '@/theme';
 import {
   getBootCache,
+  getNativeWallpaperAccentColor,
   playNativeThemeReveal,
   setBootPref,
   startNativeThemeReveal,
   syncNativeNightMode,
+  type WallpaperAccentKind,
 } from '@/services/nativeBridge';
 import { getSetting, setSetting } from '@/services/store';
 
@@ -34,6 +41,15 @@ export interface ThemeContextValue {
   isDark: boolean;
   uiStyle: UiStyle;
   themeAccent: ThemeAccentId;
+  themeAccentSource: ThemeAccentSource;
+  themeAccentCustomHex: string;
+  themeAccentRandomId: ThemeAccentId;
+  themeAccentRandomAt: number;
+  wallpaperAccentHex: string | null;
+  wallpaperAccentKind: WallpaperAccentKind;
+  supportsWallpaperColor: boolean;
+  /** 当前实际生效的预设色 ID（24h 随机模式下为当期随机命中的色块） */
+  effectiveAccentId: ThemeAccentId;
   isLiquidGlass: boolean;
   isTelegram: boolean;
   colors: ThemeColors;
@@ -47,6 +63,10 @@ export interface ThemeContextValue {
   toggleLightDark: (origin?: ThemeRevealOrigin) => void;
   setUiStyle: (next: UiStyle, origin?: ThemeRevealOrigin) => void;
   setThemeAccent: (next: ThemeAccentId, origin?: ThemeRevealOrigin) => void;
+  setThemeAccentSource: (next: ThemeAccentSource, origin?: ThemeRevealOrigin) => void;
+  setThemeAccentCustomHex: (hex: string, origin?: ThemeRevealOrigin) => void;
+  rerollRandomAccent: (origin?: ThemeRevealOrigin) => ThemeAccentId;
+  refreshWallpaperAccent: (origin?: ThemeRevealOrigin) => Promise<string | null>;
   setGlassEnabled: (enabled: boolean) => void;
   setGlassTranslucency: (value: number) => void;
   setGlassFrost: (value: number) => void;
@@ -80,6 +100,13 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
   const [mode, setModeState] = useState<ThemeMode>(boot.themeMode);
   const [uiStyle, setUiStyleState] = useState<UiStyle>(boot.uiStyle);
   const [themeAccent, setThemeAccentState] = useState<ThemeAccentId>(boot.themeAccent);
+  const [themeAccentSource, setThemeAccentSourceState] = useState<ThemeAccentSource>(boot.themeAccentSource);
+  const [themeAccentCustomHex, setThemeAccentCustomHexState] = useState<string>(boot.themeAccentCustomHex);
+  const [themeAccentRandomId, setThemeAccentRandomIdState] = useState<ThemeAccentId>(boot.themeAccentRandomId);
+  const [themeAccentRandomAt, setThemeAccentRandomAtState] = useState<number>(boot.themeAccentRandomAt);
+  const [wallpaperAccentHex, setWallpaperAccentHexState] = useState<string | null>(boot.wallpaperAccentHex);
+  const [wallpaperAccentKind, setWallpaperAccentKindState] = useState<WallpaperAccentKind>(boot.wallpaperAccentKind);
+  const [supportsWallpaperColor, setSupportsWallpaperColor] = useState<boolean>(boot.supportsWallpaperColor);
   const [glassEnabled, setGlassEnabledState] = useState<boolean>(boot.glassEnabled);
   const [glassTranslucency, setGlassTranslucencyState] = useState<number>(boot.glassTranslucency);
   const [glassFrost, setGlassFrostState] = useState<number>(boot.glassFrost);
@@ -91,30 +118,92 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
   const deferredSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const unlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const glassSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const customHexSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const randomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const accentSourceRef = useRef(themeAccentSource);
+  accentSourceRef.current = themeAccentSource;
+  const randomIdRef = useRef(themeAccentRandomId);
+  randomIdRef.current = themeAccentRandomId;
+  const randomAtRef = useRef(themeAccentRandomAt);
+  randomAtRef.current = themeAccentRandomAt;
 
   useEffect(
     () => () => {
       if (deferredSyncTimerRef.current) clearTimeout(deferredSyncTimerRef.current);
       if (unlockTimerRef.current) clearTimeout(unlockTimerRef.current);
       if (glassSaveTimerRef.current) clearTimeout(glassSaveTimerRef.current);
+      if (customHexSaveTimerRef.current) clearTimeout(customHexSaveTimerRef.current);
+      if (randomTimerRef.current) clearTimeout(randomTimerRef.current);
     },
     [],
   );
+
+  const persistRandomState = useCallback((nextId: ThemeAccentId, ts: number) => {
+    setThemeAccentRandomIdState(nextId);
+    setThemeAccentRandomAtState(ts);
+    randomIdRef.current = nextId;
+    randomAtRef.current = ts;
+    setBootPref('themeAccentRandomId', nextId);
+    setBootPref('themeAccentRandomAt', String(ts));
+    void setSetting('themeAccentRandomId', nextId).catch(() => {});
+    void setSetting('themeAccentRandomAt', ts).catch(() => {});
+  }, []);
+
+  const ensureAuto24hFresh = useCallback(
+    (force = false): ThemeAccentId => {
+      const now = Date.now();
+      const curId = randomIdRef.current;
+      const lastAt = randomAtRef.current;
+      if (!force && lastAt > 0 && now - lastAt < THEME_ACCENT_ROTATE_INTERVAL_MS) {
+        return curId;
+      }
+      const nextId = pickNextRandomAccent(curId);
+      persistRandomState(nextId, now);
+      return nextId;
+    },
+    [persistRandomState],
+  );
+
+  const syncWallpaperColorSilently = useCallback(async (): Promise<string | null> => {
+    const info = await getNativeWallpaperAccentColor();
+    setSupportsWallpaperColor(info.supported);
+    setWallpaperAccentKindState(info.kind);
+    if (info.hex) {
+      setWallpaperAccentHexState(info.hex);
+      return info.hex;
+    }
+    return null;
+  }, []);
 
   // 后台与 SQLite 对齐
   useEffect(() => {
     let alive = true;
     void (async () => {
       try {
-        const [savedMode, savedUiStyle, savedAccent, savedGlass, savedTranslucency, savedFrost] =
-          await Promise.all([
-            getSetting('themeMode'),
-            getSetting('uiStyle'),
-            getSetting('themeAccent'),
-            getSetting('glassEnabled'),
-            getSetting('glassTranslucency'),
-            getSetting('glassFrost'),
-          ]);
+        const [
+          savedMode,
+          savedUiStyle,
+          savedAccent,
+          savedAccentSource,
+          savedCustomHex,
+          savedRandomId,
+          savedRandomAt,
+          savedGlass,
+          savedTranslucency,
+          savedFrost,
+        ] = await Promise.all([
+          getSetting('themeMode'),
+          getSetting('uiStyle'),
+          getSetting('themeAccent'),
+          getSetting('themeAccentSource'),
+          getSetting('themeAccentCustomHex'),
+          getSetting('themeAccentRandomId'),
+          getSetting('themeAccentRandomAt'),
+          getSetting('glassEnabled'),
+          getSetting('glassTranslucency'),
+          getSetting('glassFrost'),
+        ]);
         if (!alive) return;
         if (savedMode === 'light' || savedMode === 'dark' || savedMode === 'system') {
           setModeState((prev) => {
@@ -133,6 +222,34 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
             if (prev !== savedAccent) setBootPref('themeAccent', savedAccent);
             return savedAccent;
           });
+        }
+        if (isThemeAccentSource(savedAccentSource)) {
+          setThemeAccentSourceState((prev) => {
+            if (prev !== savedAccentSource) setBootPref('themeAccentSource', savedAccentSource);
+            return savedAccentSource;
+          });
+          accentSourceRef.current = savedAccentSource;
+        }
+        const normHex = normalizeHexColor(savedCustomHex);
+        if (normHex) {
+          setThemeAccentCustomHexState((prev) => {
+            if (prev !== normHex) setBootPref('themeAccentCustomHex', normHex);
+            return normHex;
+          });
+        }
+        if (isThemeAccentId(savedRandomId)) {
+          setThemeAccentRandomIdState((prev) => {
+            if (prev !== savedRandomId) setBootPref('themeAccentRandomId', savedRandomId);
+            return savedRandomId;
+          });
+          randomIdRef.current = savedRandomId;
+        }
+        if (typeof savedRandomAt === 'number' && Number.isFinite(savedRandomAt) && savedRandomAt > 0) {
+          setThemeAccentRandomAtState((prev) => {
+            if (prev !== savedRandomAt) setBootPref('themeAccentRandomAt', String(savedRandomAt));
+            return savedRandomAt;
+          });
+          randomAtRef.current = savedRandomAt;
         }
         if (typeof savedGlass === 'boolean') {
           setGlassEnabledState((prev) => {
@@ -163,14 +280,71 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  // 24 小时随机轮换定时调度（启动、定时到达与切回前台均自动校验，满 24h 无感换新色）
+  useEffect(() => {
+    if (randomTimerRef.current) {
+      clearTimeout(randomTimerRef.current);
+      randomTimerRef.current = null;
+    }
+    if (themeAccentSource !== 'auto24h') return;
+
+    const now = Date.now();
+    const lastAt = themeAccentRandomAt;
+    if (lastAt <= 0 || now - lastAt >= THEME_ACCENT_ROTATE_INTERVAL_MS) {
+      ensureAuto24hFresh(true);
+      return;
+    }
+    const remaining = Math.max(5_000, THEME_ACCENT_ROTATE_INTERVAL_MS - (now - lastAt));
+    randomTimerRef.current = setTimeout(() => {
+      if (accentSourceRef.current === 'auto24h') {
+        ensureAuto24hFresh(true);
+      }
+    }, remaining);
+    return () => {
+      if (randomTimerRef.current) {
+        clearTimeout(randomTimerRef.current);
+        randomTimerRef.current = null;
+      }
+    };
+  }, [ensureAuto24hFresh, themeAccentRandomAt, themeAccentSource]);
+
+  // 前台恢复时自动检查 24h 轮换到期 & 桌面壁纸主题色变更
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') return;
+      if (accentSourceRef.current === 'auto24h') {
+        ensureAuto24hFresh(false);
+      } else if (accentSourceRef.current === 'wallpaper') {
+        void syncWallpaperColorSilently();
+      }
+    });
+    return () => sub.remove();
+  }, [ensureAuto24hFresh, syncWallpaperColorSilently]);
+
+  // 切换到跟随桌面取色时主动读取一次最新系统壁纸主色
+  useEffect(() => {
+    if (themeAccentSource === 'wallpaper') {
+      void syncWallpaperColorSilently();
+    }
+  }, [syncWallpaperColorSilently, themeAccentSource]);
+
   const resolved: ResolvedTheme =
     mode === 'system' ? (systemScheme === 'dark' ? 'dark' : 'light') : mode;
   const isDark = resolved === 'dark';
   const isLiquidGlass = uiStyle === 'liquidGlass';
   const isTelegram = uiStyle === 'telegram';
+  const effectiveAccentId: ThemeAccentId =
+    themeAccentSource === 'auto24h' ? themeAccentRandomId : themeAccent;
+  const effectiveCustomHex: string | null =
+    themeAccentSource === 'custom'
+      ? normalizeHexColor(themeAccentCustomHex) ?? '#298ACF'
+      : themeAccentSource === 'wallpaper'
+        ? normalizeHexColor(wallpaperAccentHex)
+        : null;
+
   const colors = useMemo(
-    () => paletteForTheme(resolved, uiStyle, themeAccent),
-    [resolved, uiStyle, themeAccent],
+    () => paletteForTheme(resolved, uiStyle, effectiveAccentId, effectiveCustomHex),
+    [resolved, uiStyle, effectiveAccentId, effectiveCustomHex],
   );
   const coursePalette = useMemo(() => coursePaletteForTheme(resolved), [resolved]);
 
@@ -208,7 +382,15 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
     if (!revealActiveRef.current) {
       applySystemChrome(mode, colors.bg);
     }
-  }, [applySystemChrome, colors.bg, mode, uiStyle, themeAccent]);
+  }, [
+    applySystemChrome,
+    colors.bg,
+    effectiveAccentId,
+    effectiveCustomHex,
+    mode,
+    themeAccentSource,
+    uiStyle,
+  ]);
 
   const runWithCircularReveal = useCallback(
     (expand: boolean, origin: ThemeRevealOrigin | undefined, commitState: () => void, durationMs = REVEAL_DURATION_MS) => {
@@ -304,11 +486,15 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
 
   const setThemeAccent = useCallback(
     (next: ThemeAccentId, origin?: ThemeRevealOrigin) => {
-      if (next === themeAccent) return;
+      if (next === themeAccent && themeAccentSource === 'preset') return;
       const commit = () => {
         setThemeAccentState(next);
+        setThemeAccentSourceState('preset');
+        accentSourceRef.current = 'preset';
         setBootPref('themeAccent', next);
+        setBootPref('themeAccentSource', 'preset');
         void setSetting('themeAccent', next).catch(() => {});
+        void setSetting('themeAccentSource', 'preset').catch(() => {});
       };
       if (origin && typeof origin.x === 'number' && typeof origin.y === 'number') {
         runWithCircularReveal(true, origin, commit, 400);
@@ -316,7 +502,102 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
         commit();
       }
     },
-    [runWithCircularReveal, themeAccent],
+    [runWithCircularReveal, themeAccent, themeAccentSource],
+  );
+
+  const setThemeAccentSource = useCallback(
+    (next: ThemeAccentSource, origin?: ThemeRevealOrigin) => {
+      if (next === themeAccentSource) return;
+      const commit = () => {
+        setThemeAccentSourceState(next);
+        accentSourceRef.current = next;
+        setBootPref('themeAccentSource', next);
+        void setSetting('themeAccentSource', next).catch(() => {});
+        if (next === 'auto24h') {
+          const now = Date.now();
+          if (randomAtRef.current <= 0 || now - randomAtRef.current >= THEME_ACCENT_ROTATE_INTERVAL_MS) {
+            const picked = pickNextRandomAccent(themeAccent);
+            persistRandomState(picked, now);
+          }
+        } else if (next === 'wallpaper') {
+          void syncWallpaperColorSilently();
+        }
+      };
+      if (origin && typeof origin.x === 'number' && typeof origin.y === 'number') {
+        runWithCircularReveal(true, origin, commit, 400);
+      } else {
+        commit();
+      }
+    },
+    [persistRandomState, runWithCircularReveal, syncWallpaperColorSilently, themeAccent, themeAccentSource],
+  );
+
+  const setThemeAccentCustomHex = useCallback(
+    (rawHex: string, origin?: ThemeRevealOrigin) => {
+      const norm = normalizeHexColor(rawHex);
+      if (!norm) return;
+      const commit = () => {
+        setThemeAccentCustomHexState(norm);
+        setThemeAccentSourceState('custom');
+        accentSourceRef.current = 'custom';
+        setBootPref('themeAccentCustomHex', norm);
+        setBootPref('themeAccentSource', 'custom');
+        if (customHexSaveTimerRef.current) clearTimeout(customHexSaveTimerRef.current);
+        customHexSaveTimerRef.current = setTimeout(() => {
+          void setSetting('themeAccentCustomHex', norm).catch(() => {});
+          void setSetting('themeAccentSource', 'custom').catch(() => {});
+        }, 140);
+      };
+      if (origin && typeof origin.x === 'number' && typeof origin.y === 'number') {
+        runWithCircularReveal(true, origin, commit, 400);
+      } else {
+        commit();
+      }
+    },
+    [runWithCircularReveal],
+  );
+
+  const rerollRandomAccent = useCallback(
+    (origin?: ThemeRevealOrigin): ThemeAccentId => {
+      const nextId = pickNextRandomAccent(randomIdRef.current);
+      const now = Date.now();
+      const commit = () => {
+        setThemeAccentSourceState('auto24h');
+        accentSourceRef.current = 'auto24h';
+        setBootPref('themeAccentSource', 'auto24h');
+        void setSetting('themeAccentSource', 'auto24h').catch(() => {});
+        persistRandomState(nextId, now);
+      };
+      if (origin && typeof origin.x === 'number' && typeof origin.y === 'number') {
+        runWithCircularReveal(true, origin, commit, 400);
+      } else {
+        commit();
+      }
+      return nextId;
+    },
+    [persistRandomState, runWithCircularReveal],
+  );
+
+  const refreshWallpaperAccent = useCallback(
+    async (origin?: ThemeRevealOrigin): Promise<string | null> => {
+      const info = await getNativeWallpaperAccentColor();
+      setSupportsWallpaperColor(info.supported);
+      setWallpaperAccentKindState(info.kind);
+      const commit = () => {
+        if (info.hex) setWallpaperAccentHexState(info.hex);
+        setThemeAccentSourceState('wallpaper');
+        accentSourceRef.current = 'wallpaper';
+        setBootPref('themeAccentSource', 'wallpaper');
+        void setSetting('themeAccentSource', 'wallpaper').catch(() => {});
+      };
+      if (info.hex && origin && typeof origin.x === 'number' && typeof origin.y === 'number') {
+        runWithCircularReveal(true, origin, commit, 400);
+      } else {
+        commit();
+      }
+      return info.hex;
+    },
+    [runWithCircularReveal],
   );
 
   const setGlassEnabled = useCallback((enabled: boolean) => {
@@ -367,6 +648,14 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
       isDark,
       uiStyle,
       themeAccent,
+      themeAccentSource,
+      themeAccentCustomHex,
+      themeAccentRandomId,
+      themeAccentRandomAt,
+      wallpaperAccentHex,
+      wallpaperAccentKind,
+      supportsWallpaperColor,
+      effectiveAccentId,
       isLiquidGlass,
       isTelegram,
       colors,
@@ -380,6 +669,10 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
       toggleLightDark,
       setUiStyle,
       setThemeAccent,
+      setThemeAccentSource,
+      setThemeAccentCustomHex,
+      rerollRandomAccent,
+      refreshWallpaperAccent,
       setGlassEnabled,
       setGlassTranslucency,
       setGlassFrost,
@@ -389,6 +682,7 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
       boot.supportsLiquidGlass,
       colors,
       coursePalette,
+      effectiveAccentId,
       glassEnabled,
       glassFrost,
       glassTranslucency,
@@ -397,6 +691,8 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
       isTelegram,
       isTransitioning,
       mode,
+      refreshWallpaperAccent,
+      rerollRandomAccent,
       resetGlassTuning,
       resolved,
       setGlassEnabled,
@@ -404,10 +700,19 @@ export function AppThemeProvider({ children }: { children: React.ReactNode }) {
       setGlassTranslucency,
       setMode,
       setThemeAccent,
+      setThemeAccentCustomHex,
+      setThemeAccentSource,
       setUiStyle,
+      supportsWallpaperColor,
       themeAccent,
+      themeAccentCustomHex,
+      themeAccentRandomAt,
+      themeAccentRandomId,
+      themeAccentSource,
       toggleLightDark,
       uiStyle,
+      wallpaperAccentHex,
+      wallpaperAccentKind,
     ],
   );
 
@@ -428,6 +733,14 @@ export function useTheme(): ThemeContextValue {
       isDark: false,
       uiStyle: 'classic',
       themeAccent: 'blue',
+      themeAccentSource: 'preset',
+      themeAccentCustomHex: '#298ACF',
+      themeAccentRandomId: 'blue',
+      themeAccentRandomAt: 0,
+      wallpaperAccentHex: null,
+      wallpaperAccentKind: 'none',
+      supportsWallpaperColor: false,
+      effectiveAccentId: 'blue',
       isLiquidGlass: false,
       isTelegram: false,
       colors: paletteForTheme('light'),
@@ -441,6 +754,10 @@ export function useTheme(): ThemeContextValue {
       toggleLightDark: () => {},
       setUiStyle: () => {},
       setThemeAccent: () => {},
+      setThemeAccentSource: () => {},
+      setThemeAccentCustomHex: () => {},
+      rerollRandomAccent: () => 'blue',
+      refreshWallpaperAccent: async () => null,
       setGlassEnabled: () => {},
       setGlassTranslucency: () => {},
       setGlassFrost: () => {},

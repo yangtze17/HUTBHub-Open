@@ -273,9 +273,10 @@ export default function ImportScreen() {
         return;
       }
 
+      // 一键导入可能在后续成绩或考试任务中取消。已落库的课表应立即反映在今日与侧栏。
+      if (isLastInQueue || kind === 'schedule' || kind === 'lab') void refreshAcademic();
       if (isLastInQueue) {
         hapticSuccess();
-        void refreshAcademic();
         setOverlay((prev) => ({
           ...prev,
           visible: true,

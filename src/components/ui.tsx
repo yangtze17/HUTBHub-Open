@@ -1,11 +1,28 @@
 import React, { useEffect, useMemo, useRef } from 'react';
-import { ActivityIndicator, Animated, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { ActivityIndicator, Animated, StyleSheet, Text, View, useWindowDimensions, type StyleProp, type ViewStyle } from 'react-native';
 import { font, radius, shadow, spacing, type ThemeColors } from '@/theme';
 import { useTheme } from '@/providers/ThemeProvider';
 import { Icon } from './Icon';
 import { LiquidGlass, type LiquidGlassVariant } from './LiquidGlass';
-import { SpringPressable } from './Motion';
+import { SpringPressable, useReducedMotion } from './Motion';
 import { hapticTap } from '@/services/haptics';
+
+/** Split the available width after the gap, keeping both cards in a row equally tall. */
+export function TileGrid({ children }: { children: React.ReactNode }) {
+  const { width, fontScale } = useWindowDimensions();
+  const items = React.Children.toArray(children);
+  const columns = width - 2 * spacing.lg >= 2 * (32 + 102 * Math.max(1, fontScale)) + spacing.md ? 2 : 1;
+  const rows = [];
+  for (let i = 0; i < items.length; i += columns) {
+    rows.push(
+      <View key={i} style={{ flexDirection: 'row', gap: spacing.md }}>
+        {items.slice(i, i + columns)}
+        {columns === 2 && i + 1 === items.length && <View style={{ flex: 1 }} />}
+      </View>,
+    );
+  }
+  return <View style={{ gap: spacing.md }}>{rows}</View>;
+}
 
 /**
  * Glasmio 哑光卡片：
@@ -66,16 +83,25 @@ export function GlassSwitch({
 }) {
   const { colors, isDark, isTelegram } = useTheme();
   const anim = useRef(new Animated.Value(value ? 1 : 0)).current;
+  const reduced = useReducedMotion();
 
   useEffect(() => {
-    Animated.spring(anim, {
-      toValue: value ? 1 : 0,
+    const toValue = value ? 1 : 0;
+    if (reduced) {
+      anim.setValue(toValue);
+      return;
+    }
+    const animation = Animated.spring(anim, {
+      toValue,
       stiffness: 420,
       damping: 26,
       mass: 0.7,
       useNativeDriver: true,
-    }).start();
-  }, [anim, value]);
+      overshootClamping: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [anim, value, reduced]);
 
   const translateX = anim.interpolate({
     inputRange: [0, 1],
@@ -150,7 +176,7 @@ export function Section({
     <View style={[styles.section, style]}>
       {(title || right) && (
         <View style={styles.sectionHead}>
-          {!!title && <Text style={styles.sectionTitle}>{title}</Text>}
+          {!!title && <Text accessibilityRole="header" style={styles.sectionTitle}>{title}</Text>}
           {right}
         </View>
       )}
@@ -327,6 +353,7 @@ export function PrimaryButton({
     <SpringPressable
       onPress={onPress}
       disabled={disabled || loading}
+      accessibilityState={{ busy: !!loading }}
       scaleTo={0.96}
       style={[styles.primaryBtn, (disabled || loading) && styles.primaryBtnDisabled]}
     >
@@ -367,6 +394,8 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
     section: { marginBottom: spacing.xl },
     sectionHead: {
       flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: spacing.sm,
       alignItems: 'center',
       justifyContent: 'space-between',
       marginBottom: spacing.md,
@@ -408,7 +437,7 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
     },
     emptyAction: {
       marginTop: spacing.lg,
-      minHeight: 46,
+      minHeight: 48,
       minWidth: 140,
       justifyContent: 'center',
       alignItems: 'center',
@@ -442,8 +471,8 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
     rowTitle: { fontSize: 15, fontWeight: '600', color: colors.ink },
     rowDesc: { fontSize: 12.5, color: colors.muted, marginTop: 2, lineHeight: 17.5 },
     chip: {
-      minHeight: 38,
-      minWidth: 44,
+      minHeight: 48,
+      minWidth: 48,
       alignItems: 'center',
       justifyContent: 'center',
       paddingHorizontal: spacing.md + 2,

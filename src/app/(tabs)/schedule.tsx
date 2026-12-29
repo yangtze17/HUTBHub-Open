@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useScrollToTop } from 'expo-router';
 import type { Course, ScheduleChangeRecord } from '@/types';
-import { font, radius, shadow, spacing, type ThemeColors } from '@/theme';
+import { font, radius, spacing, type ThemeColors } from '@/theme';
 import { useTheme } from '@/providers/ThemeProvider';
 import {
   CAMPUS_LABEL,
-  SEASON_LABEL,
+  periodsForCampus,
   resolveSeason,
   type CampusKey,
   type SeasonMode,
@@ -16,15 +17,15 @@ import { useNow } from '@/hooks/useNow';
 import { useImport } from '@/services/importContext';
 import { DrawerMenuButton } from '@/providers/DrawerProvider';
 import { getSetting, setSetting } from '@/services/store';
-import { WEEKDAY_LABELS, minutesOfDay, visibleCourses, weekOf, withTimes } from '@/services/academic';
+import { WEEKDAY_LABELS, minutesOfDay, visibleCourses, weekDateOf, weekOf, withTimes } from '@/services/academic';
 import { filterCoursesByWeek } from '@/services/parsers';
 import { getScheduleChangeLog } from '@/services/scheduleEdit';
 import { hapticTap, hapticTick } from '@/services/haptics';
 import { DayCourseList, WeekGrid } from '@/components/Schedule';
 import { CourseActionManager, type CourseActionManagerHandle } from '@/components/ScheduleModals';
-import { Badge, Card, Chip, EmptyState, GlassSwitch, PrimaryButton, Row, Section } from '@/components/ui';
-import { SlidingSegment, SpringPressable } from '@/components/Motion';
-import { BackdropSource, LiquidGlass } from '@/components/LiquidGlass';
+import { Card, EmptyState, GlassSwitch, PrimaryButton, Row, Section } from '@/components/ui';
+import { SlidingSegment, SpringModal, SpringPressable } from '@/components/Motion';
+import { BackdropSource } from '@/components/LiquidGlass';
 import { QuickThemeOrb } from '@/components/ThemeModeControl';
 import { FLOATING_TAB_CLEARANCE } from '@/components/BouncyTabBar';
 import { Icon } from '@/components/Icon';
@@ -39,11 +40,26 @@ const CAMPUS_OPTIONS = [
   { value: 'north' as const, label: CAMPUS_LABEL.north },
 ];
 
+const SEASON_OPTIONS = [
+  { value: 'auto' as const, label: '自动' },
+  { value: 'summer' as const, label: '夏季' },
+  { value: 'winter' as const, label: '冬季' },
+];
+
 export default function ScheduleScreen() {
   const insets = useSafeAreaInsets();
+  const scrollRef = useRef<ScrollView>(null);
+  useScrollToTop(scrollRef);
   const data = useAcademicData();
   const { start, progress } = useImport();
   const today = useNow();
+  const { width, fontScale } = useWindowDimensions();
+  const narrow = width < 360;
+  const [weekPicker, setWeekPicker] = useState(false);
+  const [timetablePicker, setTimetablePicker] = useState(false);
+  const [campus, setCampus] = useState<CampusKey>(data.campus);
+  const [seasonMode, setSeasonMode] = useState<SeasonMode>(data.seasonMode);
+  const [saving, setSaving] = useState(false);
   const { colors, isDark, isTelegram } = useTheme();
   const styles = useMemo(() => makeStyles(colors, isDark, isTelegram), [colors, isDark, isTelegram]);
 
@@ -101,6 +117,7 @@ export default function ScheduleScreen() {
   };
 
   const changeDay = (i: number) => {
+    if (i === dayIdx) return;
     hapticTick();
     prefTouched.current = true;
     setManualDay(i);
@@ -109,6 +126,7 @@ export default function ScheduleScreen() {
 
   const resetDay = () => {
     hapticTick();
+    setManualWeek(null);
     prefTouched.current = true;
     setManualDay(null);
     void setSetting('scheduleDayIdx', -1).catch(() => {});
@@ -132,6 +150,15 @@ export default function ScheduleScreen() {
   const totalWeeks = data.totalWeeks || 20;
   const activeWeek = Math.min(Math.max(manualWeek ?? currentWeek, 1), totalWeeks);
   const isCurrentWeek = !outOfTerm && activeWeek === currentWeek;
+  const dates = useMemo(
+    () => WEEKDAY_LABELS.map((_, i) => weekDateOf(data.termStart, activeWeek, i + 1)),
+    [data.termStart, activeWeek],
+  );
+  const selectWeek = (week: number) => {
+    if (week !== activeWeek) hapticTick();
+    setManualWeek(week === currentWeek ? null : week);
+    setWeekPicker(false);
+  };
 
   const baseCourses = useMemo(
     () => visibleCourses(data.courses, data.showLabCourses),
@@ -155,36 +182,52 @@ export default function ScheduleScreen() {
     return Math.max(max, 12);
   }, [baseCourses]);
 
-  const activeSeason = useMemo(() => resolveSeason(data.seasonMode, today), [data.seasonMode, today]);
-
-  const switchCampus = (next: CampusKey) => {
-    if (next === data.campus && !data.hasCustomPeriods) return;
-    void (async () => {
-      try {
-        await setSetting('campus', next);
-        await setSetting('periods', []);
-        await data.refresh();
-      } catch (e) {
-        console.warn('[schedule] 切换校区失败', e);
-      }
-    })();
+  const activeSeason = resolveSeason(data.seasonMode, today) === 'summer' ? '夏季' : '冬季';
+  const timetableName = data.hasCustomPeriods ? '自定义' : activeSeason;
+  const changed = campus !== data.campus || seasonMode !== data.seasonMode;
+  const preview = useMemo(
+    () => changed ? periodsForCampus(campus, seasonMode, today) : data.periods,
+    [changed, campus, seasonMode, today, data.periods],
+  );
+  const openTimetable = () => {
+    hapticTick();
+    setCampus(data.campus);
+    setSeasonMode(data.seasonMode);
+    setTimetablePicker(true);
   };
 
-  const cycleSeasonMode = () => {
+  const saveTimetable = async () => {
+    setSaving(true);
+    try {
+      if (campus !== data.campus) await setSetting('campus', campus);
+      if (seasonMode !== data.seasonMode) await setSetting('seasonMode', seasonMode);
+      if (data.hasCustomPeriods) await setSetting('periods', []);
+      await data.refresh();
+      setTimetablePicker(false);
+    } catch {
+      Alert.alert('作息未能保存', '请稍后重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const applyTimetable = () => {
+    if (!changed || saving) return;
     hapticTap();
-    const order: SeasonMode[] = ['auto', 'summer', 'winter'];
-    const next = order[(order.indexOf(data.seasonMode) + 1) % order.length];
-    void (async () => {
-      try {
-        await setSetting('seasonMode', next);
-        await setSetting('periods', []);
-        await data.refresh();
-      } catch (e) {
-        console.warn('[schedule] 切换作息季节失败', e);
-      }
-    })();
+    if (!data.hasCustomPeriods) {
+      void saveTimetable();
+      return;
+    }
+    Alert.alert('切换作息？', '切换后将使用校区的默认时间，当前自定义节次时间会被清除。', [
+      { text: '保留', style: 'cancel' },
+      { text: '切换', onPress: () => void saveTimetable() },
+    ]);
   };
 
+  const showReturn = !outOfTerm && (!isCurrentWeek || (view === 'list' && dayIdx !== todayIdx));
+  const weekStatus = outOfTerm ? '学期外' : isCurrentWeek ? '本周' : '';
+  const weekCount = `${weekCourses.length} 节`;
+  const showWeekCount = width >= 390 && fontScale <= 1.15;
   const weeks = useMemo(() => Array.from({ length: totalWeeks }, (_, i) => i + 1), [totalWeeks]);
 
   const toggleLab = () => {
@@ -202,13 +245,13 @@ export default function ScheduleScreen() {
   const openAddCourse = useCallback(
     (day?: number, section?: number) => {
       manageRef.current?.openEditor({
-        defaultDay: day ?? todayIdx + 1,
+        defaultDay: day ?? (view === 'list' ? dayIdx : todayIdx) + 1,
         defaultStartSection: section ?? 1,
         defaultEndSection: Math.min(sectionCount, (section ?? 1) + 1),
         defaultWeek: activeWeek,
       });
     },
-    [activeWeek, sectionCount, todayIdx],
+    [activeWeek, sectionCount, todayIdx, dayIdx, view],
   );
 
   const handleManageSlot = useCallback((courses: Course[], week: number) => {
@@ -222,130 +265,107 @@ export default function ScheduleScreen() {
   return (
     <BackdropSource sourceId="tabContent" style={styles.root}>
       <SafeAreaView style={styles.root} edges={['top']}>
-        <View style={styles.head}>
+        <View style={[styles.head, narrow && styles.headNarrow]}>
           <DrawerMenuButton />
-          <View style={styles.headTitleWrap}>
-            <Text style={styles.title}>课表</Text>
-            {!!data.currentTerm && <Text style={styles.termTag}>{data.currentTerm}</Text>}
+          <SpringPressable
+            onPress={openTimetable}
+            scaleTo={0.98}
+            style={styles.headTitleWrap}
+            accessibilityLabel={`课表，${CAMPUS_LABEL[data.campus]}，${timetableName}作息，选择校区与作息`}
+          >
+            <Text style={styles.title} numberOfLines={1} adjustsFontSizeToFit>课表</Text>
+            <View style={styles.subheading}>
+              <Text style={styles.caption} adjustsFontSizeToFit numberOfLines={1}>
+                {CAMPUS_LABEL[data.campus]} · {timetableName}
+              </Text>
+              <Icon name="chevronDown" size={13} color={colors.muted} />
+            </View>
+          </SpringPressable>
+          <View style={styles.headActions}>
+            <SpringPressable
+              onPress={() => {
+                hapticTap();
+                manageRef.current?.openManageCenter();
+              }}
+              style={styles.headerActionButton}
+              accessibilityLabel="课表管理与调课"
+              accessibilityHint={changeRecords.length ? `有 ${changeRecords.length} 条调整记录` : undefined}
+            >
+              <Icon name="edit" size={20} color={colors.ink} />
+              {changeRecords.length > 0 && <View style={styles.manageBadge} />}
+            </SpringPressable>
+            <View style={styles.actionDivider} />
+            <SpringPressable
+              onPress={() => {
+                hapticTap();
+                openAddCourse();
+              }}
+              style={styles.headerActionButton}
+              accessibilityLabel="添加自定义课程"
+            >
+              <Icon name="plus" size={23} color={colors.primary} strokeWidth={2.2} />
+            </SpringPressable>
           </View>
-          <View style={styles.viewSwitchWrap}>
-            <SlidingSegment options={VIEW_OPTIONS} value={view} onChange={changeView} compact />
-          </View>
-          <QuickThemeOrb size={40} />
+          <QuickThemeOrb size={44} />
         </View>
 
         <ScrollView
+          ref={scrollRef}
           contentContainerStyle={[
             styles.scroll,
             { paddingBottom: insets.bottom + FLOATING_TAB_CLEARANCE },
           ]}
           showsVerticalScrollIndicator={false}
         >
-          <View style={styles.weekBar}>
+          <View style={[styles.weekBar, narrow && styles.weekBarNarrow]}>
             <SpringPressable
-              onPress={() => {
-                if (activeWeek > 1) hapticTick();
-                setManualWeek(Math.max(1, activeWeek - 1));
-              }}
-              scaleTo={0.88}
+              onPress={() => selectWeek(activeWeek - 1)}
+              disabled={activeWeek <= 1}
               accessibilityLabel="上一周"
-              style={styles.arrowShadow}
+              style={styles.weekArrow}
             >
-              <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={21} style={styles.arrow}>
-                <Icon name="chevronLeft" size={20} color={colors.ink} strokeWidth={2} />
-              </LiquidGlass>
+              <Icon name="chevronLeft" size={20} color={activeWeek <= 1 ? colors.faint : colors.ink} />
             </SpringPressable>
-            <View style={styles.weekCenter}>
-              <Text style={styles.weekText}>第 {activeWeek} 周</Text>
-              <Text style={styles.weekStatus}>
-                {isCurrentWeek ? '本周' : outOfTerm ? '学期外' : `当前第 ${currentWeek} 周`}
+            <SpringPressable
+              style={[styles.weekPicker, narrow && styles.weekPickerNarrow]}
+              onPress={() => setWeekPicker(true)}
+              accessibilityLabel={`第 ${activeWeek} 周，选择周次`}
+              accessibilityHint={`${weekStatus}共 ${weekCount}`}
+            >
+              <Text style={[styles.weekText, narrow && styles.weekTextNarrow]} numberOfLines={1} adjustsFontSizeToFit>
+                第 {activeWeek} 周
               </Text>
-            </View>
+              <Icon name="chevronDown" size={14} color={colors.muted} />
+            </SpringPressable>
             <SpringPressable
-              onPress={() => {
-                if (activeWeek < totalWeeks) hapticTick();
-                setManualWeek(Math.min(totalWeeks, activeWeek + 1));
-              }}
-              scaleTo={0.88}
+              onPress={() => selectWeek(activeWeek + 1)}
+              disabled={activeWeek >= totalWeeks}
               accessibilityLabel="下一周"
-              style={styles.arrowShadow}
+              style={styles.weekArrow}
             >
-              <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={21} style={styles.arrow}>
-                <Icon name="chevronRight" size={20} color={colors.ink} strokeWidth={2} />
-              </LiquidGlass>
+              <Icon name="chevronRight" size={20} color={activeWeek >= totalWeeks ? colors.faint : colors.ink} />
             </SpringPressable>
-            <View style={styles.flex1} />
-
-            {/* 课表页面独立管理入口：编辑、调课、停课与撤销记录统一由此进入 */}
-            <SpringPressable
-              onPress={() => {
-                hapticTap();
-                manageRef.current?.openManageCenter();
-              }}
-              scaleTo={0.92}
-              accessibilityLabel="课表管理与调课"
-              style={styles.manageBtn}
-            >
-              <Icon name="swap" size={14} color={colors.primary} strokeWidth={2.1} />
-              <Text style={styles.manageBtnText}>管理</Text>
-              {changeRecords.length > 0 && (
-                <View style={styles.manageBadge}>
-                  <Text style={styles.manageBadgeText}>{changeRecords.length}</Text>
-                </View>
-              )}
-            </SpringPressable>
-
-            <SpringPressable
-              onPress={() => {
-                hapticTap();
-                openAddCourse();
-              }}
-              scaleTo={0.92}
-              accessibilityLabel="添加自定义课程"
-              style={styles.addCourseBtn}
-            >
-              <Icon name="plus" size={15} color={colors.onPrimary} strokeWidth={2.2} />
-              <Text style={styles.addCourseText}>加课</Text>
-            </SpringPressable>
-          </View>
-
-          <View style={styles.campusBar}>
-            <View style={styles.campusSwitchWrap}>
-              <SlidingSegment options={CAMPUS_OPTIONS} value={data.campus} onChange={switchCampus} compact />
-            </View>
-
-            <View style={styles.campusRightRow}>
-              {manualWeek !== null && activeWeek !== currentWeek ? (
-                <SpringPressable
-                  onPress={() => {
-                    hapticTick();
-                    setManualWeek(null);
-                  }}
-                  scaleTo={0.92}
-                  style={styles.backWeekBtn}
-                >
-                  <Text style={styles.backWeekText}>回本周</Text>
+            {/* 复用状态区，切周时箭头和视图切换器始终留在同一位置。 */}
+            <View style={styles.weekStatus}>
+              {showReturn ? (
+                <SpringPressable onPress={view === 'grid' ? () => selectWeek(currentWeek) : resetDay} style={styles.returnButton}>
+                  <Text style={[styles.backWeekText, narrow && styles.returnTextNarrow]} numberOfLines={1} adjustsFontSizeToFit>
+                    {view === 'grid' ? '回本周' : '回到今天'}
+                  </Text>
                 </SpringPressable>
               ) : (
-                <Badge label={`${weekCourses.length} 节`} tone="primary" />
+                <Text style={styles.caption} numberOfLines={1} adjustsFontSizeToFit>
+                  {showWeekCount ? `${weekStatus} · ${weekCount}` : weekStatus}
+                </Text>
               )}
-
-              <SpringPressable
-                onPress={cycleSeasonMode}
-                scaleTo={0.93}
-                accessibilityLabel="切换夏冬季作息模式"
-                style={styles.seasonShadow}
-              >
-                <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={999} style={styles.seasonBtn}>
-                  <Icon name="clock" size={14} color={colors.primary} />
-                  <Text style={styles.seasonText}>
-                    {data.seasonMode === 'auto'
-                      ? `${activeSeason === 'summer' ? '夏季' : '冬季'} · 自动`
-                      : SEASON_LABEL[activeSeason]}
-                  </Text>
-                </LiquidGlass>
-              </SpringPressable>
             </View>
+            <SlidingSegment
+              options={VIEW_OPTIONS}
+              value={view}
+              onChange={changeView}
+              compact
+              style={narrow ? styles.viewSwitchNarrow : styles.viewSwitch}
+            />
           </View>
 
           {hiddenLabCount > 0 && <Text style={styles.outOfTerm}>已隐藏 {hiddenLabCount} 节实验课</Text>}
@@ -355,7 +375,7 @@ export default function ScheduleScreen() {
               <EmptyState
                 icon="calendar"
                 title="还没有课表"
-                desc="可从教务系统自动抓取，或直接点击右上角「加课」手动创建课程"
+                desc="导入教务课表，或点右上角的加号手动添加课程"
                 actionLabel={progress.active ? '导入中…' : '导入教务课表'}
                 onAction={progress.active ? undefined : () => start('schedule')}
               />
@@ -386,7 +406,7 @@ export default function ScheduleScreen() {
                 />
               </Card>
               <Text style={styles.gridHint}>
-                点按查看课程详情 · 长按课程或点右上角「管理」编辑/调课/停课 · 长按空白格加课
+                点按查看详情 · 长按课程换色或管理 · 长按空白格加课
               </Text>
             </View>
           ) : (
@@ -399,21 +419,22 @@ export default function ScheduleScreen() {
                       scaleTo={0.9}
                       style={[styles.dayTab, i === dayIdx && styles.dayTabActive]}
                       accessibilityRole="tab"
+                      accessibilityLabel={`${w}${dates[i] ? `，${dates[i]!.getMonth() + 1}月${dates[i]!.getDate()}日` : ''}${isCurrentWeek && i === todayIdx ? '，今天' : ''}`}
                       accessibilityState={{ selected: i === dayIdx }}
                     >
                       <Text style={[styles.dayTabText, i === dayIdx && styles.dayTabTextActive]}>
                         {w.replace('周', '')}
                       </Text>
-                      {i === todayIdx && <View style={[styles.todayDot, i === dayIdx && styles.todayDotOn]} />}
+                      {dates[i] && (
+                        <Text style={[styles.dayNumber, i === dayIdx && styles.dayTabTextActive]}>
+                          {dates[i]!.getDate()}
+                        </Text>
+                      )}
+                      {isCurrentWeek && i === todayIdx && <View style={[styles.todayDot, i === dayIdx && styles.todayDotOn]} />}
                     </SpringPressable>
                   </View>
                 ))}
               </View>
-              {manualDay !== null && manualDay !== todayIdx && (
-                <SpringPressable onPress={resetDay} scaleTo={0.93} style={styles.backToday}>
-                  <Text style={styles.backTodayText}>回到今天</Text>
-                </SpringPressable>
-              )}
               <Section title={`${WEEKDAY_LABELS[dayIdx]} · ${dayCourses.length} 节`}>
                 {dayCourses.length === 0 ? (
                   <Card>
@@ -437,21 +458,11 @@ export default function ScheduleScreen() {
             </>
           )}
 
-          <Section title="快速切周">
-            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-              {weeks.map((w) => (
-                <Chip
-                  key={w}
-                  label={`${w}`}
-                  active={w === activeWeek}
-                  onPress={() => {
-                    if (w !== activeWeek) hapticTick();
-                    setManualWeek(w);
-                  }}
-                />
-              ))}
-            </ScrollView>
-          </Section>
+          <SpringPressable onPress={() => setWeekPicker(true)} style={styles.weekShortcut}>
+            <Icon name="calendar" size={18} color={colors.onPrimarySoft} />
+            <Text style={styles.backWeekText}>快速切周 · 第 {activeWeek} 周</Text>
+            <Icon name="chevronDown" size={16} color={colors.onPrimarySoft} />
+          </SpringPressable>
 
           <Section title="数据与导入">
             <Card>
@@ -507,6 +518,70 @@ export default function ScheduleScreen() {
           </Section>
         </ScrollView>
 
+        <SpringModal visible={timetablePicker} onClose={() => !saving && setTimetablePicker(false)}>
+          <View style={styles.pickerHead}>
+            <Text accessibilityRole="header" style={styles.weekText}>校区与作息</Text>
+            <SpringPressable
+              onPress={() => setTimetablePicker(false)}
+              disabled={saving}
+              accessibilityLabel="关闭作息设置"
+              style={styles.iconButton}
+            >
+              <Icon name="close" size={20} color={colors.ink} />
+            </SpringPressable>
+          </View>
+          <ScrollView style={styles.shrink} contentContainerStyle={styles.timetable}>
+            <Text style={styles.dayTabText}>上课校区</Text>
+            <SlidingSegment options={CAMPUS_OPTIONS} value={campus} onChange={setCampus} compact disabled={saving} />
+            <Text style={styles.dayTabText}>作息时间</Text>
+            <SlidingSegment options={SEASON_OPTIONS} value={seasonMode} onChange={setSeasonMode} compact disabled={saving} />
+            <Text style={styles.timetableHint}>
+              {data.hasCustomPeriods && !changed
+                ? '当前使用自定义作息'
+                : seasonMode === 'auto'
+                  ? '5 月至 9 月使用夏季作息，其余月份使用冬季作息'
+                  : `全年使用${seasonMode === 'summer' ? '夏季' : '冬季'}作息`}
+            </Text>
+            {!!preview[0] && !!preview[4] && (
+              <View style={styles.periodPreview}>
+                <Icon name="clock" size={16} color={colors.primary} />
+                <Text style={[styles.dayTabText, styles.flex1]}>第 1 节 {preview[0].start}</Text>
+                <Text style={[styles.dayTabText, styles.flex1]}>第 5 节 {preview[4].start}</Text>
+              </View>
+            )}
+          </ScrollView>
+          <PrimaryButton label="应用作息" onPress={applyTimetable} disabled={!changed} loading={saving} />
+        </SpringModal>
+
+        <SpringModal visible={weekPicker} onClose={() => setWeekPicker(false)}>
+          <View style={styles.pickerHead}>
+            <View style={styles.flex1}>
+              <Text accessibilityRole="header" style={styles.weekText}>选择周次</Text>
+              {!!data.currentTerm && (
+                <Text style={styles.caption} numberOfLines={1} adjustsFontSizeToFit>{data.currentTerm}</Text>
+              )}
+            </View>
+            <SpringPressable onPress={() => setWeekPicker(false)} accessibilityLabel="关闭周次选择" style={styles.iconButton}>
+              <Icon name="close" size={20} color={colors.ink} />
+            </SpringPressable>
+          </View>
+          <ScrollView style={styles.shrink} contentContainerStyle={styles.weekGrid}>
+            {weeks.map((w) => (
+              <SpringPressable key={w} onPress={() => selectWeek(w)}
+                accessibilityLabel={`第 ${w} 周${w === liveWeek ? '，本周' : ''}`}
+                accessibilityState={{ selected: activeWeek === w }}
+                style={[styles.weekOption, w === liveWeek && styles.liveOption, w === activeWeek && styles.selectedOption]}>
+                <Text style={[styles.dayTabText, w === activeWeek && styles.dayTabTextActive]}>{w}</Text>
+              </SpringPressable>
+            ))}
+          </ScrollView>
+          {liveWeek > 0 && (
+            <SpringPressable onPress={() => selectWeek(liveWeek)} style={styles.backWeekBtn}>
+              <Text style={styles.backWeekText}>回本周 · 第 {liveWeek} 周</Text>
+            </SpringPressable>
+          )}
+        </SpringModal>
+
         <CourseActionManager
           ref={manageRef}
           activeWeek={activeWeek}
@@ -536,115 +611,86 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       alignItems: 'center',
       gap: spacing.md,
       paddingHorizontal: spacing.lg,
-      paddingVertical: spacing.sm + 2,
+      paddingVertical: spacing.sm,
     },
-    headTitleWrap: { flex: 1 },
+    headNarrow: { paddingHorizontal: spacing.md, gap: 6 },
+    headTitleWrap: { flex: 1, minHeight: 48, justifyContent: 'center', gap: 1 },
     title: { fontSize: font.title, fontWeight: '700', color: colors.ink },
-    termTag: { fontSize: 12, color: colors.muted, marginTop: 1 },
-    viewSwitchWrap: { width: 112 },
+    subheading: { flexDirection: 'row', alignItems: 'center', gap: 3 },
+    caption: { fontSize: font.caption, color: colors.muted, flexShrink: 1 },
+    headActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      borderRadius: radius.pill,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.line,
+      backgroundColor: colors.surface,
+      overflow: 'hidden',
+    },
+    headerActionButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+    actionDivider: { width: StyleSheet.hairlineWidth, height: 16, backgroundColor: colors.lineStrong },
+    manageBadge: {
+      position: 'absolute',
+      right: 6,
+      top: 6,
+      width: 7,
+      height: 7,
+      borderRadius: radius.pill,
+      backgroundColor: colors.primary,
+    },
     weekBar: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 7,
+      marginLeft: -spacing.sm,
       marginBottom: spacing.sm + 2,
-      paddingHorizontal: spacing.xs,
     },
-    arrowShadow: {
-      width: 40,
-      height: 40,
-      borderRadius: radius.pill,
-      ...(isDark ? shadow.none : shadow.card),
-    },
-    arrow: {
-      width: 40,
-      height: 40,
-      borderRadius: radius.pill,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    weekCenter: { alignItems: 'center', marginHorizontal: 2, minWidth: 66 },
-    weekText: { fontSize: 16, fontWeight: '700', color: colors.ink },
-    weekStatus: { fontSize: 11, color: colors.muted, marginTop: 1 },
-    manageBtn: {
+    weekBarNarrow: { marginLeft: -spacing.md },
+    weekArrow: { width: 44, minHeight: 48, alignItems: 'center', justifyContent: 'center' },
+    weekPicker: {
+      width: 84,
+      minHeight: 48,
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 4,
-      minHeight: 36,
-      paddingHorizontal: 11,
-      borderRadius: radius.pill,
-      backgroundColor: colors.primarySoft,
-    },
-    manageBtnText: {
-      fontSize: 12.5,
-      fontWeight: '700',
-      color: colors.primary,
-    },
-    manageBadge: {
-      minWidth: 17,
-      height: 17,
-      paddingHorizontal: 4,
-      borderRadius: 8.5,
-      backgroundColor: colors.primary,
-      alignItems: 'center',
       justifyContent: 'center',
-      marginLeft: 1,
+      gap: 2,
     },
-    manageBadgeText: {
-      fontSize: 10,
-      fontWeight: '800',
-      color: '#FFFFFF',
-      includeFontPadding: false,
-    },
-    addCourseBtn: {
+    weekPickerNarrow: { width: 74 },
+    weekTextNarrow: { fontSize: 15 },
+    returnTextNarrow: { fontSize: 11.5 },
+    weekText: { fontSize: 16, fontWeight: '700', color: colors.ink, flexShrink: 1, fontVariant: ['tabular-nums'] },
+    weekStatus: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+    returnButton: { minHeight: 48, width: '100%', alignItems: 'center', justifyContent: 'center' },
+    viewSwitch: { width: 112 },
+    viewSwitchNarrow: { width: 96 },
+    shrink: { flexShrink: 1 },
+    timetable: { paddingVertical: spacing.md, gap: spacing.md },
+    timetableHint: { fontSize: font.caption, color: colors.muted },
+    periodPreview: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 4,
-      minHeight: 36,
-      paddingHorizontal: 12,
-      borderRadius: radius.pill,
-      backgroundColor: colors.primary,
+      gap: spacing.sm,
+      padding: spacing.md,
+      borderRadius: radius.sm,
+      backgroundColor: colors.surfaceAlt,
     },
-    addCourseText: {
-      fontSize: 13,
-      fontWeight: '700',
-      color: colors.onPrimary,
-    },
+    iconButton: { width: 48, minHeight: 48, paddingHorizontal: 0, alignItems: 'center', justifyContent: 'center' },
+    pickerHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+    weekGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, justifyContent: 'center', paddingVertical: spacing.md },
+    weekOption: { width: '18%', minWidth: 48, minHeight: 48, alignItems: 'center', justifyContent: 'center',
+      backgroundColor: colors.surfaceAlt, borderRadius: 14 },
+    liveOption: { borderColor: colors.primary, borderWidth: 1.5 },
+    selectedOption: { backgroundColor: colors.primary },
+    weekShortcut: { flexDirection: 'row', gap: 8, minHeight: 48, alignItems: 'center', justifyContent: 'center',
+      marginBottom: spacing.lg, backgroundColor: colors.primarySoft, borderRadius: radius.pill },
     backWeekBtn: {
-      minHeight: 34,
-      paddingHorizontal: spacing.md,
+      minHeight: 48,
+      paddingHorizontal: 10,
       borderRadius: radius.pill,
       backgroundColor: colors.primarySoft,
       alignItems: 'center',
       justifyContent: 'center',
     },
     backWeekText: { fontSize: 12.5, fontWeight: '700', color: colors.onPrimarySoft },
-    campusBar: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: spacing.sm,
-      marginBottom: spacing.md,
-      paddingHorizontal: spacing.xs,
-    },
-    campusSwitchWrap: { width: 152 },
-    campusRightRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-    },
-    seasonShadow: {
-      borderRadius: radius.pill,
-      ...(isDark ? shadow.none : shadow.card),
-    },
-    seasonBtn: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 5,
-      minHeight: 38,
-      paddingHorizontal: 12,
-      borderRadius: radius.pill,
-    },
-    seasonText: { fontSize: 12.5, fontWeight: '600', color: colors.ink },
     flex1: { flex: 1 },
     gridWrap: { marginBottom: spacing.lg },
     gridCard: { padding: 0, overflow: 'hidden' },
@@ -655,6 +701,8 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       marginTop: 8,
     },
     emptyCustomBtn: {
+      minHeight: 48,
+      justifyContent: 'center',
       alignSelf: 'center',
       paddingHorizontal: 16,
       paddingVertical: 8,
@@ -665,9 +713,9 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
       fontWeight: '700',
       color: colors.primary,
     },
-    dayBar: { flexDirection: 'row', gap: 6, marginBottom: spacing.md },
+    dayBar: { flexDirection: 'row', gap: 4, marginBottom: spacing.md },
     dayTab: {
-      minHeight: 46,
+      minHeight: 58,
       alignItems: 'center',
       justifyContent: 'center',
       paddingVertical: spacing.sm,
@@ -684,18 +732,8 @@ const makeStyles = (colors: ThemeColors, isDark: boolean, isTelegram = false) =>
     dayTabActive: { backgroundColor: colors.primary, borderColor: 'transparent' },
     dayTabText: { fontSize: font.label, color: colors.ink, fontWeight: '600' },
     dayTabTextActive: { color: colors.onPrimary, fontWeight: '700' },
-    todayDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 3, backgroundColor: colors.primary },
+    dayNumber: { fontSize: 12, color: colors.muted, marginTop: 2, fontVariant: ['tabular-nums'] },
+    todayDot: { position: 'absolute', bottom: 4, width: 5, height: 5, borderRadius: 2.5, backgroundColor: colors.primary },
     todayDotOn: { backgroundColor: colors.onPrimary },
-    backToday: {
-      alignSelf: 'flex-end',
-      minHeight: 34,
-      paddingHorizontal: spacing.md,
-      marginTop: -spacing.xs,
-      marginBottom: spacing.sm,
-      borderRadius: radius.pill,
-      backgroundColor: colors.primarySoft,
-      justifyContent: 'center',
-    },
-    backTodayText: { fontSize: font.label, fontWeight: '600', color: colors.onPrimarySoft },
     btnRow: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.md },
   });

@@ -7,8 +7,10 @@ import React, {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import {
+  AccessibilityInfo,
   Animated,
   BackHandler,
   Easing,
@@ -34,20 +36,57 @@ import { AmbientBackdrop, LiquidGlass } from './LiquidGlass';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
-/**
- * Telegram 风格 Q 弹按压容器（纯原生驱动 60/120fps，单视图节点）：
- * 使用 Animated.createAnimatedComponent(Pressable)，保证 flex / width / margin 等
- * 布局属性直接落在外层节点上，绝不在 flexDirection: 'row' 内发生宽度塌陷。
- */
+// 所有按钮共享一次系统订阅，避免每个按压控件各自访问原生桥。
+const ReducedMotion = createContext(false);
+export const useReducedMotion = () => useContext(ReducedMotion);
+
+/** 让原生驱动直接绑定静态 style。减少动态效果时只改变透明度。 */
+export function usePressFeedback(scaleTo: number, disabled = false) {
+  const reduced = useReducedMotion();
+  const [amount] = useState(() => new Animated.Value(0));
+  // 快速点击周次边界、保存后禁用等场景不一定收到 onPressOut。
+  useLayoutEffect(() => {
+    if (disabled || reduced) amount.setValue(0);
+  }, [amount, disabled, reduced]);
+  return useMemo(() => {
+    const animate = (toValue: number) => {
+      if (reduced) {
+        amount.setValue(toValue);
+        return;
+      }
+      // 指尖压下时接近临界阻尼，松开时延续当前速度，给回弹留出极小余量。
+      const pressing = toValue === 1;
+      Animated.spring(amount, {
+        toValue,
+        stiffness: 540,
+        damping: pressing ? 32 : 26,
+        mass: 0.52,
+        overshootClamping: pressing,
+        isInteraction: false,
+        useNativeDriver: true,
+      }).start();
+    };
+    return {
+      onPressIn: () => animate(1),
+      onPressOut: () => animate(0),
+      style: {
+        opacity: amount.interpolate({ inputRange: [0, 1], outputRange: [1, reduced ? 0.8 : 0.92], extrapolate: 'clamp' }),
+        transform: [{ scale: amount.interpolate({ inputRange: [0, 1], outputRange: [1, reduced ? 1 : scaleTo] }) }],
+      },
+    };
+  }, [amount, reduced, scaleTo]);
+}
+
 export function SpringPressable({
   children,
   onPress,
   onLongPress,
   disabled,
   style,
-  scaleTo = 0.945,
+  scaleTo = 0.97,
   accessibilityRole = 'button',
   accessibilityLabel,
+  accessibilityHint,
   accessibilityState,
   hitSlop,
 }: {
@@ -59,43 +98,25 @@ export function SpringPressable({
   scaleTo?: number;
   accessibilityRole?: 'button' | 'tab' | 'radio' | 'switch' | 'none';
   accessibilityLabel?: string;
-  accessibilityState?: { selected?: boolean; disabled?: boolean; checked?: boolean };
+  accessibilityHint?: string;
+  accessibilityState?: { selected?: boolean; disabled?: boolean; checked?: boolean; busy?: boolean };
   hitSlop?: number;
 }) {
-  const scale = useRef(new Animated.Value(1)).current;
-
-  const pressIn = () => {
-    Animated.spring(scale, {
-      toValue: scaleTo,
-      stiffness: 540,
-      damping: 26,
-      mass: 0.58,
-      useNativeDriver: true,
-    }).start();
-  };
-
-  const pressOut = () => {
-    Animated.spring(scale, {
-      toValue: 1,
-      stiffness: 380,
-      damping: 17,
-      mass: 0.68,
-      useNativeDriver: true,
-    }).start();
-  };
+  const feedback = usePressFeedback(scaleTo, disabled);
 
   return (
     <AnimatedPressable
       onPress={onPress}
       onLongPress={onLongPress}
       disabled={disabled}
-      onPressIn={pressIn}
-      onPressOut={pressOut}
+      onPressIn={feedback.onPressIn}
+      onPressOut={feedback.onPressOut}
       hitSlop={hitSlop}
       accessibilityRole={accessibilityRole}
       accessibilityLabel={accessibilityLabel}
-      accessibilityState={accessibilityState}
-      style={[style, { transform: [{ scale }] }]}
+      accessibilityHint={accessibilityHint}
+      accessibilityState={disabled ? { ...accessibilityState, disabled: true } : accessibilityState}
+      style={disabled ? style : [style, feedback.style]}
     >
       {children}
     </AnimatedPressable>
@@ -128,13 +149,7 @@ export function useOverlayPortal(): OverlayPortalRegistry | null {
 }
 
 function OverlayPortalHost({ registry }: { registry: OverlayPortalRegistry }) {
-  const [, bump] = useState(0);
-
-  useLayoutEffect(() => {
-    return registry.subscribe(() => bump((n) => n + 1));
-  }, [registry]);
-
-  const entries = registry.getEntries();
+  const entries = useSyncExternalStore(registry.subscribe, registry.getEntries, registry.getEntries);
   if (entries.length === 0) return null;
 
   return (
@@ -149,6 +164,21 @@ function OverlayPortalHost({ registry }: { registry: OverlayPortalRegistry }) {
 }
 
 export function OverlayPortalProvider({ children }: { children: React.ReactNode }) {
+  const [reduced, setReduced] = useState(false);
+  useEffect(() => {
+    let pending = true;
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', (value) => {
+      pending = false;
+      setReduced(value);
+    });
+    void AccessibilityInfo.isReduceMotionEnabled().then((value) => {
+      if (pending) setReduced(value);
+    }).catch(() => {});
+    return () => {
+      pending = false;
+      subscription.remove();
+    };
+  }, []);
   const entriesRef = useRef<PortalEntry[]>([]);
   const listenersRef = useRef<Set<() => void>>(new Set());
 
@@ -188,29 +218,29 @@ export function OverlayPortalProvider({ children }: { children: React.ReactNode 
   }, []);
 
   return (
-    <OverlayPortalContext.Provider value={registry}>
-      <View style={styles.portalProviderRoot} collapsable={false}>
-        {children}
-        <OverlayPortalHost registry={registry} />
-      </View>
-    </OverlayPortalContext.Provider>
+    <ReducedMotion.Provider value={reduced}>
+      <OverlayPortalContext.Provider value={registry}>
+        <View style={styles.portalProviderRoot} collapsable={false}>
+          {children}
+          <OverlayPortalHost registry={registry} />
+        </View>
+      </OverlayPortalContext.Provider>
+    </ReducedMotion.Provider>
   );
 }
 
-/**
- * Telegram 风格流畅居中弹窗容器（同窗口零热区偏移 + 静止态零硬件层缓存版）：
- *  - 优先通过 `OverlayPortalProvider` 渲染在主 Activity 同窗口顶层，消除跨窗口 `<Modal>` 状态栏触摸坐标偏移；
- *  - 仅在约 185ms 进退场动画期间开启 `renderToHardwareTextureAndroid` 与 `transform`，动画落定后立即卸除
- *    硬件离屏纹理与缩放矩阵，确保弹窗内部动态增高（如拼多多二维码切换为九宫格/多选题）、ScrollView 滚动与按钮点击热区 100% 精准对齐。
- */
+/** 同窗口弹窗。只在进退场时启用纹理缓存，静止时卸除变换以保证触摸坐标准确。 */
 export function SpringModal({
   visible,
   onClose,
+  onDismiss,
   children,
   cardStyle,
 }: {
   visible: boolean;
   onClose: () => void;
+  /** 仅在退场完成后释放懒加载弹窗的数据。中途重新打开不会触发。 */
+  onDismiss?: () => void;
   children: React.ReactNode;
   cardStyle?: StyleProp<ViewStyle>;
 }) {
@@ -218,127 +248,89 @@ export function SpringModal({
   const insets = useSafeAreaInsets();
   const { height: winHeight } = useWindowDimensions();
   const portal = useOverlayPortal();
-  const portalIdRef = useRef<string>(`spring-modal-${nextPortalSeq++}`);
-
+  const [portalId] = useState(() => `spring-modal-${nextPortalSeq++}`);
+  const reduced = useReducedMotion();
   const [mounted, setMounted] = useState(visible);
-  const [animating, setAnimating] = useState(false);
-  const backdrop = useRef(new Animated.Value(0)).current;
-  const cardAlpha = useRef(new Animated.Value(0.5)).current;
-  const scale = useRef(new Animated.Value(0.945)).current;
-  const translateY = useRef(new Animated.Value(22)).current;
+  const [animating, setAnimating] = useState(visible && !reduced);
+  const [progress] = useState(() => new Animated.Value(visible && reduced ? 1 : 0));
+  const cardMotion = useMemo(() => ({
+    opacity: progress,
+    transform: [
+      { translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) },
+      { scale: progress.interpolate({ inputRange: [0, 1], outputRange: [0.983, 1] }) },
+    ],
+  }), [progress]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
 
-  useEffect(() => {
-    const enterCurve = Easing.bezier(0.23, 1, 0.32, 1);
-    const exitCurve = Easing.bezier(0.4, 0, 1, 1);
-    if (visible) {
-      setMounted(true);
-      setAnimating(true);
-      backdrop.stopAnimation();
-      cardAlpha.stopAnimation();
-      scale.stopAnimation();
-      translateY.stopAnimation();
-      backdrop.setValue(0);
-      cardAlpha.setValue(0.5);
-      scale.setValue(0.945);
-      translateY.setValue(22);
-      const id = requestAnimationFrame(() => {
-        Animated.parallel([
-          Animated.timing(backdrop, {
-            toValue: 1,
-            duration: 200,
-            easing: Easing.out(Easing.cubic),
-            useNativeDriver: true,
-          }),
-          Animated.timing(cardAlpha, {
-            toValue: 1,
-            duration: 100,
-            easing: Easing.out(Easing.quad),
-            useNativeDriver: true,
-          }),
-          Animated.timing(scale, {
-            toValue: 1,
-            duration: 245,
-            easing: enterCurve,
-            useNativeDriver: true,
-          }),
-          Animated.timing(translateY, {
-            toValue: 0,
-            duration: 245,
-            easing: enterCurve,
-            useNativeDriver: true,
-          }),
-        ]).start(({ finished }) => {
-          if (finished) {
-            scale.setValue(1);
-            translateY.setValue(0);
-            cardAlpha.setValue(1);
-            setAnimating(false);
-          }
-        });
-      });
-      return () => cancelAnimationFrame(id);
+  useLayoutEffect(() => {
+    if (reduced) {
+      progress.setValue(visible ? 1 : 0);
+      setAnimating(false);
+      setMounted(visible);
+      if (mounted && !visible) onDismissRef.current?.();
+      return;
     }
-    if (mounted) {
-      setAnimating(true);
-      Animated.parallel([
-        Animated.timing(backdrop, {
-          toValue: 0,
-          duration: 150,
-          easing: exitCurve,
-          useNativeDriver: true,
-        }),
-        Animated.timing(cardAlpha, {
-          toValue: 0,
-          duration: 130,
-          easing: exitCurve,
-          useNativeDriver: true,
-        }),
-        Animated.timing(scale, {
-          toValue: 0.96,
-          duration: 150,
-          easing: exitCurve,
-          useNativeDriver: true,
-        }),
-        Animated.timing(translateY, {
-          toValue: 16,
-          duration: 150,
-          easing: exitCurve,
-          useNativeDriver: true,
-        }),
-      ]).start(({ finished }) => {
-        if (finished) {
-          setAnimating(false);
+    if (!mounted) {
+      if (visible) {
+        setAnimating(true);
+        setMounted(true);
+      }
+      return;
+    }
+
+    // 首帧已经挂载透明卡片。切换方向时从当前进度继续，不重置或重复启动。
+    setAnimating(true);
+    const animation = Animated.timing(progress, {
+      toValue: visible ? 1 : 0,
+      duration: visible ? 230 : 145,
+      easing: visible ? Easing.bezier(0.23, 1, 0.32, 1) : Easing.bezier(0.4, 0, 1, 1),
+      useNativeDriver: true,
+    });
+    let cancelled = false;
+    const frame = requestAnimationFrame(() => {
+      animation.start(({ finished }) => {
+        if (!finished || cancelled) return;
+        setAnimating(false);
+        if (!visible) {
           setMounted(false);
+          onDismissRef.current?.();
         }
       });
-    }
-    return undefined;
-  }, [visible, mounted, backdrop, cardAlpha, scale, translateY]);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      animation.stop();
+    };
+  }, [visible, mounted, reduced, progress]);
 
   useEffect(() => {
-    if (!visible) return undefined;
+    if (!mounted) return undefined;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      onCloseRef.current();
+      if (visible) onCloseRef.current();
       return true;
     });
     return () => sub.remove();
-  }, [visible]);
+  }, [mounted, visible]);
 
   const handleClose = useCallback(() => {
     onCloseRef.current();
   }, []);
 
-  const shouldRender = visible || mounted;
   const safePadTop = Math.max(insets.top, spacing.lg) + 8;
   const safePadBottom = Math.max(insets.bottom, spacing.lg) + 8;
-  const maxCardHeight = Math.max(300, Math.round(winHeight - safePadTop - safePadBottom));
+  const maxCardHeight = Math.max(0, Math.round(winHeight - safePadTop - safePadBottom));
 
-  const overlayNode = shouldRender ? (
+  const overlayNode = mounted ? (
     <KeyboardAvoidingView
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       style={[styles.modalRoot, { paddingTop: safePadTop, paddingBottom: safePadBottom }]}
+      pointerEvents={visible ? 'auto' : 'box-only'}
+      accessibilityViewIsModal
+      importantForAccessibility={visible ? 'yes' : 'no-hide-descendants'}
       collapsable={false}
     >
       <Animated.View
@@ -346,7 +338,7 @@ export function SpringModal({
           styles.modalBackdrop,
           {
             backgroundColor: isDark ? 'rgba(0, 0, 0, 0.62)' : 'rgba(15, 23, 42, 0.44)',
-            opacity: backdrop,
+            opacity: progress,
           },
         ]}
       >
@@ -359,12 +351,7 @@ export function SpringModal({
         style={[
           styles.modalShadowWrap,
           { maxHeight: maxCardHeight },
-          animating
-            ? {
-                opacity: cardAlpha,
-                transform: [{ translateY }, { scale }],
-              }
-            : null,
+          animating ? cardMotion : null,
         ]}
       >
         <View
@@ -393,29 +380,18 @@ export function SpringModal({
 
   useLayoutEffect(() => {
     if (!portal) return;
-    const id = portalIdRef.current;
-    if (shouldRender && overlayNode) {
-      portal.upsert(id, overlayNode);
-    } else {
-      portal.remove(id);
-    }
-  });
+    if (overlayNode) portal.upsert(portalId, overlayNode);
+    else portal.remove(portalId);
+  }, [portal, portalId, overlayNode]);
 
   useLayoutEffect(() => {
-    if (!portal) return undefined;
-    const id = portalIdRef.current;
-    return () => {
-      portal.remove(id);
-    };
-  }, [portal]);
+    if (portal) return () => portal.remove(portalId);
+  }, [portal, portalId]);
 
-  if (portal) {
-    return null;
-  }
-  if (!shouldRender) return null;
+  if (portal || !mounted) return null;
 
   return (
-    <Modal visible={shouldRender} transparent animationType="none" onRequestClose={handleClose}>
+    <Modal visible={mounted} transparent animationType="none" onRequestClose={handleClose}>
       {overlayNode}
     </Modal>
   );
@@ -434,11 +410,17 @@ export function TelegramSubPage({
   style?: StyleProp<ViewStyle>;
 }) {
   const { colors } = useTheme();
+  const reduced = useReducedMotion();
   const tx = useRef(new Animated.Value(26)).current;
   const opacity = useRef(new Animated.Value(0.82)).current;
 
   useEffect(() => {
-    Animated.parallel([
+    if (reduced) {
+      tx.setValue(0);
+      opacity.setValue(1);
+      return;
+    }
+    const enter = Animated.parallel([
       Animated.spring(tx, {
         toValue: 0,
         stiffness: 270,
@@ -451,14 +433,17 @@ export function TelegramSubPage({
         duration: 150,
         useNativeDriver: true,
       }),
-    ]).start();
-  }, [tx, opacity]);
+    ]);
+    enter.start();
+    return () => enter.stop();
+  }, [tx, opacity, reduced]);
 
   return (
     <Animated.View
       style={[
         styles.subPage,
-        { backgroundColor: colors.bg, opacity, transform: [{ translateX: tx }] },
+        { backgroundColor: colors.bg },
+        !reduced && { opacity, transform: [{ translateX: tx }] },
         style,
       ]}
     >
@@ -514,10 +499,7 @@ export interface SegmentOption<T extends string> {
   icon?: string;
 }
 
-/**
- * Telegram 风格 Q 弹滑动胶囊分段器：
- * 选中背景块以弹性物理轨迹在选项间滑动，并在移动中附带轻微果冻拉伸形变（squash & stretch）。
- */
+/** 选中块只做平移，快速连点时接续当前位置。 */
 export function SlidingSegment<T extends string>({
   options,
   value,
@@ -535,44 +517,28 @@ export function SlidingSegment<T extends string>({
 }) {
   const { colors, isDark, isLiquidGlass, isTelegram } = useTheme();
   const [trackW, setTrackW] = useState(0);
+  const reduced = useReducedMotion();
   const activeIdx = Math.max(
     0,
     options.findIndex((o) => o.value === value),
   );
-  const pos = useRef(new Animated.Value(activeIdx)).current;
-  const stretch = useRef(new Animated.Value(1)).current;
-  const didMount = useRef(false);
+  const [pos] = useState(() => new Animated.Value(activeIdx));
+  const lastIdx = useRef(activeIdx);
 
-  useEffect(() => {
-    if (!didMount.current) {
-      didMount.current = true;
+  useLayoutEffect(() => {
+    if (reduced || lastIdx.current === activeIdx) {
       pos.setValue(activeIdx);
-      return;
-    }
-    Animated.parallel([
-      Animated.spring(pos, {
+    } else {
+      Animated.timing(pos, {
         toValue: activeIdx,
-        stiffness: 270,
-        damping: 17,
-        mass: 0.85,
+        duration: 210,
+        easing: Easing.bezier(0.2, 0.8, 0.2, 1),
         useNativeDriver: true,
-      }),
-      Animated.sequence([
-        Animated.timing(stretch, {
-          toValue: 1.12,
-          duration: 85,
-          useNativeDriver: true,
-        }),
-        Animated.spring(stretch, {
-          toValue: 1,
-          stiffness: 340,
-          damping: 14,
-          mass: 0.7,
-          useNativeDriver: true,
-        }),
-      ]),
-    ]).start();
-  }, [activeIdx, pos, stretch]);
+      }).start();
+    }
+    lastIdx.current = activeIdx;
+    return () => pos.stopAnimation();
+  }, [activeIdx, pos, reduced]);
 
   const onLayout = (e: LayoutChangeEvent) => {
     const w = e.nativeEvent.layout.width;
@@ -580,14 +546,10 @@ export function SlidingSegment<T extends string>({
   };
 
   const pad = 3;
-  const innerW = Math.max(0, trackW - pad * 2);
+  const innerW = Math.max(0, trackW - (pad + StyleSheet.hairlineWidth) * 2);
   const segW = options.length > 0 ? innerW / options.length : 0;
 
-  const translateX = pos.interpolate({
-    inputRange: options.map((_, i) => i),
-    outputRange: options.map((_, i) => i * segW),
-    extrapolate: 'clamp',
-  });
+  const translateX = useMemo(() => Animated.multiply(pos, segW), [pos, segW]);
 
   return (
     <View
@@ -656,7 +618,7 @@ export function SlidingSegment<T extends string>({
                     ? 'rgba(255, 255, 255, 0.22)'
                     : 'rgba(255, 255, 255, 0.98)',
               shadowOpacity: isDark ? 0.32 : 0.12,
-              transform: [{ translateX }, { scaleX: stretch }],
+              transform: [{ translateX }],
             },
           ]}
         />
@@ -678,12 +640,12 @@ export function SlidingSegment<T extends string>({
               );
             }}
             accessibilityRole="radio"
-            accessibilityState={{ selected: active }}
+            accessibilityState={{ selected: active, checked: active, disabled }}
             accessibilityLabel={opt.label}
             style={[
               styles.segBtn,
               {
-                minHeight: compact ? 34 : 38,
+                minHeight: compact ? 42 : 46,
                 gap: compact ? 3.5 : 5,
                 paddingHorizontal: compact ? 4 : spacing.sm,
               },
@@ -704,7 +666,7 @@ export function SlidingSegment<T extends string>({
               style={[
                 styles.segLabel,
                 {
-                  fontSize: compact ? 11.5 : 13,
+                  fontSize: compact ? 12.5 : 13,
                   color: active ? colors.ink : colors.muted,
                   fontWeight: active ? '700' : '500',
                 },
@@ -796,6 +758,7 @@ const styles = StyleSheet.create({
   },
   modalShadowWrap: {
     width: '100%',
+    maxWidth: 480,
     borderRadius: 26,
     shadowColor: '#000000',
     shadowOpacity: 0.24,
@@ -822,7 +785,7 @@ const styles = StyleSheet.create({
     shadowColor: '#000000',
     shadowRadius: 10,
     shadowOffset: { width: 0, height: 2 },
-    elevation: 3,
+    elevation: 0,
   },
   segBtn: {
     flex: 1,

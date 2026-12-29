@@ -6,8 +6,9 @@ import type {
   ScheduleCourseMutation,
 } from '@/types';
 import { inferCalendarTermKey } from '@/config/school';
-import { colorIndexOf, LIGHT_COURSE_PALETTE } from '@/theme';
+import { colorIndexOf, customCourseHex, LIGHT_COURSE_PALETTE_ALL, normalizeCourseColorIndex } from '@/theme';
 import { WEEKDAY_LABELS, resolveTermStart, weeksText } from './academic';
+import { compactWeekColors, courseColorForWeek, serializeWeekColors } from './courseColors';
 import { initDatabase } from './database';
 import { getCourses, getSetting, setSetting } from './store';
 
@@ -90,14 +91,18 @@ export function formatWeeksInputText(weeks: number[]): string {
 
 /** 对齐 JUWPHub `nextColorIndex`：同名课程复用同色，新课程优先挑尚未占用的色板下标 */
 export function pickCourseColorIndex(existing: Course[], name: string, preferred?: number): number {
-  const size = LIGHT_COURSE_PALETTE.length;
+  const size = LIGHT_COURSE_PALETTE_ALL.length;
   if (typeof preferred === 'number' && Number.isFinite(preferred) && preferred >= 0) {
-    return Math.trunc(preferred) % size;
+    return normalizeCourseColorIndex(preferred);
   }
   const cleanName = name.trim();
   const same = existing.find((c) => c.name.trim() === cleanName);
-  if (same) return ((same.colorIndex % size) + size) % size;
-  const used = new Set(existing.map((c) => ((c.colorIndex % size) + size) % size));
+  if (same) return normalizeCourseColorIndex(same.colorIndex);
+  const used = new Set(
+    existing
+      .map((c) => normalizeCourseColorIndex(c.colorIndex))
+      .filter((index) => !customCourseHex(index)),
+  );
   const hashed = colorIndexOf(cleanName || '课程');
   if (!used.has(hashed)) return hashed;
   for (let step = 1; step < size; step += 1) {
@@ -117,8 +122,12 @@ export interface PlannedScheduleEdit {
   previewCourses: Course[];
 }
 
-function cloneCourse(c: Course): Course {
-  return { ...c, weeks: [...c.weeks] };
+function cloneCourse(c: Course, weeks = c.weeks, weekColors = c.weekColors): Course {
+  const result = { ...c, weeks: [...weeks] };
+  const overrides = compactWeekColors(weeks, c.colorIndex, weekColors);
+  if (overrides) result.weekColors = overrides;
+  else delete result.weekColors;
+  return result;
 }
 
 function courseIdentityKey(c: Pick<Course, 'term' | 'name' | 'teacher' | 'room' | 'day' | 'startSection' | 'endSection' | 'kind'>): string {
@@ -156,7 +165,7 @@ export function planCancelSingleSession(
 
   const remaining = target.weeks.filter((w) => w !== targetWeek);
   const before = cloneCourse(target);
-  const after = remaining.length > 0 ? { ...cloneCourse(target), weeks: remaining } : null;
+  const after = remaining.length > 0 ? cloneCourse(target, remaining) : null;
 
   const previewCourses = allCourses
     .map((c) => (c.id === courseId ? after : cloneCourse(c)))
@@ -186,7 +195,7 @@ export function planCancelFromWeekOnward(
 
   const kept = target.weeks.filter((w) => w < fromWeek);
   const before = cloneCourse(target);
-  const after = kept.length > 0 ? { ...cloneCourse(target), weeks: kept } : null;
+  const after = kept.length > 0 ? cloneCourse(target, kept) : null;
 
   const previewCourses = allCourses
     .map((c) => (c.id === courseId ? after : cloneCourse(c)))
@@ -281,14 +290,21 @@ export function planRescheduleCourse(
     (c) => c.id !== target.id && courseIdentityKey(c) === candidateIdentity,
   );
 
+  // 跨周时把覆盖色跟随课程移动。并入已有课块时，其余周继续沿用目标课块原配色。
+  const destinationColors = { ...existingSibling?.weekColors };
+  for (const week of destinationWeeks) {
+    const originalWeek = params.scope === 'once' ? params.sourceWeek : week;
+    destinationColors[week] = courseColorForWeek(target, originalWeek);
+  }
+
   const mutations: ScheduleCourseMutation[] = [];
   const nextList: Course[] = [];
   let syntheticNewId = -Math.max(1, Date.now() % 1_000_000);
 
   if (existingSibling) {
     const mergedWeeks = normalizeWeeksList([...existingSibling.weeks, ...destinationWeeks], maxWeek);
-    const updatedSource = remainingWeeks.length > 0 ? { ...cloneCourse(target), weeks: remainingWeeks } : null;
-    const updatedSibling: Course = { ...cloneCourse(existingSibling), weeks: mergedWeeks };
+    const updatedSource = remainingWeeks.length > 0 ? cloneCourse(target, remainingWeeks) : null;
+    const updatedSibling = cloneCourse(existingSibling, mergedWeeks, destinationColors);
     mutations.push({ before: cloneCourse(target), after: updatedSource });
     mutations.push({ before: cloneCourse(existingSibling), after: updatedSibling });
     for (const c of allCourses) {
@@ -303,12 +319,11 @@ export function planRescheduleCourse(
   } else if (remainingWeeks.length === 0) {
     // 整门课直接平移到新槽位（无需拆行）
     const movedInPlace: Course = {
-      ...cloneCourse(target),
+      ...cloneCourse(target, destinationWeeks, destinationColors),
       day: toDay,
       startSection: toStart,
       endSection: toEnd,
       room: toRoom,
-      weeks: destinationWeeks,
     };
     mutations.push({ before: cloneCourse(target), after: movedInPlace });
     for (const c of allCourses) {
@@ -316,15 +331,14 @@ export function planRescheduleCourse(
     }
   } else {
     // 多周课拆行：原行保留剩余周次，克隆新行承载调课目标周次（继承颜色、教师、类型）
-    const shortenedSource: Course = { ...cloneCourse(target), weeks: remainingWeeks };
+    const shortenedSource = cloneCourse(target, remainingWeeks);
     const spawnedCourse: Course = {
-      ...cloneCourse(target),
+      ...cloneCourse(target, destinationWeeks, destinationColors),
       id: syntheticNewId--,
       day: toDay,
       startSection: toStart,
       endSection: toEnd,
       room: toRoom,
-      weeks: destinationWeeks,
     };
     mutations.push({ before: cloneCourse(target), after: shortenedSource });
     mutations.push({ before: null, after: spawnedCourse });
@@ -357,7 +371,7 @@ export function applyUndoMutationsInMemory(
   currentCourses: Course[],
   mutations: ScheduleCourseMutation[],
 ): Course[] {
-  let list = currentCourses.map(cloneCourse);
+  let list = currentCourses.map(c => cloneCourse(c));
   for (let i = mutations.length - 1; i >= 0; i -= 1) {
     const m = mutations[i];
     if (m.before === null && m.after !== null) {
@@ -414,8 +428,8 @@ async function applyMutationsToDb(
       if (m.before === null && m.after !== null) {
         const c = m.after;
         const res = await db.runAsync(
-          `INSERT INTO courses (term, name, teacher, room, day, start_section, end_section, weeks, kind, color_index, is_custom)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO courses (term, name, teacher, room, day, start_section, end_section, weeks, kind, color_index, is_custom, week_colors)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             c.term,
             c.name,
@@ -428,6 +442,7 @@ async function applyMutationsToDb(
             c.kind,
             c.colorIndex,
             c.isCustom ? 1 : 0,
+            serializeWeekColors(c),
           ],
         );
         committed.push({
@@ -441,7 +456,7 @@ async function applyMutationsToDb(
         const c = m.after;
         await db.runAsync(
           `UPDATE courses
-           SET term = ?, name = ?, teacher = ?, room = ?, day = ?, start_section = ?, end_section = ?, weeks = ?, kind = ?, color_index = ?, is_custom = ?
+           SET term = ?, name = ?, teacher = ?, room = ?, day = ?, start_section = ?, end_section = ?, weeks = ?, kind = ?, color_index = ?, is_custom = ?, week_colors = ?
            WHERE id = ?`,
           [
             c.term,
@@ -455,6 +470,7 @@ async function applyMutationsToDb(
             c.kind,
             c.colorIndex,
             c.isCustom ? 1 : 0,
+            serializeWeekColors(c),
             m.before.id,
           ],
         );
@@ -519,6 +535,7 @@ export async function saveCourseEdit(
     weeks,
     kind,
     colorIndex,
+    weekColors: compactWeekColors(weeks, colorIndex, oldCourse?.weekColors),
     isCustom: oldCourse ? Boolean(oldCourse.isCustom) : true,
   };
 
@@ -537,6 +554,41 @@ export async function saveCourseEdit(
     mutations: committed,
   };
   await pushChangeRecord(record);
+  return record;
+}
+
+/** 颜色变更只写颜色列。指定周次只影响当周，未指定则统一当前课块的所有周次。 */
+export async function saveCourseColor(
+  courseId: number,
+  index: number,
+  week?: number,
+): Promise<ScheduleChangeRecord> {
+  if (index !== normalizeCourseColorIndex(index)) throw new Error('请选择有效的课块颜色');
+  const term = await ensureActiveTerm();
+  const before = (await getCourses(term)).find(c => c.id === courseId);
+  if (!before) throw new Error('课程已更新，请重新选择');
+  if (week != null && !before.weeks.includes(week)) throw new Error(`这门课在第 ${week} 周没有安排`);
+  const after: Course = week != null
+    ? cloneCourse(before, before.weeks, { ...before.weekColors, [week]: index })
+    : { ...cloneCourse(before), colorIndex: index, weekColors: undefined };
+  const record: ScheduleChangeRecord = {
+    id: newRecordId(),
+    term,
+    kind: 'change_color',
+    title: `已更改「${before.name}」颜色`,
+    detail: `${week == null ? '全部周次' : `仅第 ${week} 周`} · ${dayText(before.day)} ${sectionText(before.startSection, before.endSection)}`,
+    createdAt: Date.now(),
+    mutations: [{ before, after }],
+  };
+  const db = await initDatabase();
+  await db.withTransactionAsync(async () => {
+    const result = await db.runAsync(
+      'UPDATE courses SET color_index = ?, week_colors = ? WHERE id = ? AND term = ?',
+      [after.colorIndex, serializeWeekColors(after), after.id, term],
+    );
+    if (!result.changes) throw new Error('课程已更新，请重新选择');
+    await pushChangeRecord(record);
+  });
   return record;
 }
 
@@ -634,12 +686,19 @@ async function revertRecordInTransaction(
       await db.runAsync('DELETE FROM courses WHERE id = ?', [m.after.id]);
     } else if (m.before !== null) {
       const c = m.before;
+      if (record.kind === 'change_color') {
+        await db.runAsync(
+          'UPDATE courses SET color_index = ?, week_colors = ? WHERE id = ? AND term = ?',
+          [c.colorIndex, serializeWeekColors(c), c.id, c.term],
+        );
+        continue;
+      }
       if (m.after !== null && m.after.id !== c.id) {
         await db.runAsync('DELETE FROM courses WHERE id = ?', [m.after.id]);
       }
       await db.runAsync(
-        `INSERT OR REPLACE INTO courses (id, term, name, teacher, room, day, start_section, end_section, weeks, kind, color_index, is_custom)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO courses (id, term, name, teacher, room, day, start_section, end_section, weeks, kind, color_index, is_custom, week_colors)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           c.id,
           c.term,
@@ -653,6 +712,7 @@ async function revertRecordInTransaction(
           c.kind,
           c.colorIndex,
           c.isCustom ? 1 : 0,
+          serializeWeekColors(c),
         ],
       );
     }

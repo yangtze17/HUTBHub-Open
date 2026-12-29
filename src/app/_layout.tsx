@@ -75,6 +75,7 @@ function RootNavigator() {
               <Stack.Screen name="express" />
               <Stack.Screen name="toolbox" />
               <Stack.Screen name="widgets" />
+              <Stack.Screen name="settings" />
             </Stack>
           </AcademicProvider>
         </ImportProvider>

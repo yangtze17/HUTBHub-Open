@@ -104,6 +104,22 @@ export function courseState(c: TimedCourse, nowMin: number): CourseState {
   return 'past';
 }
 
+/** The summary already excludes courses without a mapped time. */
+export function dayStatus(summary: DaySummary, nowMin: number): string {
+  const next = summary.nextCourse;
+  if (!next) {
+    return summary.courses.length && summary.courses.every((c) => courseState(c, nowMin) === 'past')
+      ? '今日课程已结束'
+      : '';
+  }
+  const live = courseState(next, nowMin) === 'live';
+  const minutes = (live ? next.endMin : next.startMin) - nowMin;
+  const duration = minutes < 60
+    ? `${minutes} 分钟`
+    : `${Math.floor(minutes / 60)} 小时${minutes % 60 ? ` ${minutes % 60} 分钟` : ''}`;
+  return `${duration}后${live ? '下课' : '上课'}`;
+}
+
 /**
  * 按「显示实验课」设置过滤课程。
  *

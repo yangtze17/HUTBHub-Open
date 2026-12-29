@@ -2,7 +2,7 @@
   "expo": {
     "name": "湖工商Hub Open",
     "slug": "hutb-hub-open",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "splash": {
@@ -27,7 +27,7 @@
     "scheme": "hutbhub-open",
     "android": {
       "package": "com.meoo.hutbhub.open",
-      "versionCode": 2,
+      "versionCode": 3,
       "adaptiveIcon": {
         "foregroundImage": "./assets/icon-foreground.png",
         "monochromeImage": "./assets/icon-foreground.png",

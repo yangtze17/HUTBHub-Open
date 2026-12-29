@@ -1,9 +1,10 @@
 import type { Course, ExamEntry, ScheduleChangeRecord, ScoreRecord, StudentCard } from '@/types';
 import { initDatabase } from './database';
+import { compactWeekColors, readWeekColors, serializeWeekColors } from './courseColors';
 import type { CampusKey, SeasonMode } from '@/config/school';
 import type { ShortcutItem } from '@/config/shortcuts';
 import type { HomePinKey } from '@/config/homePins';
-import type { ThemeAccentId, ThemeMode, UiStyle } from '@/theme';
+import type { ThemeAccentId, ThemeAccentSource, ThemeMode, UiStyle } from '@/theme';
 
 /**
  * 纯本地存储层：全部课表、教务数据与偏好仅保存在本机 SQLite，不向任何服务器上传。
@@ -18,11 +19,16 @@ export interface Settings {
   seasonMode: SeasonMode;
   periods: { index: number; start: string; end: string }[];
   lastImportAt: number;
+  importedScheduleTerms: string[];
   showLabCourses: boolean;
   disclaimerAccepted: string;
   themeMode: ThemeMode;
   uiStyle: UiStyle;
   themeAccent: ThemeAccentId;
+  themeAccentSource: ThemeAccentSource;
+  themeAccentCustomHex: string;
+  themeAccentRandomId: ThemeAccentId;
+  themeAccentRandomAt: number;
   glassEnabled: boolean;
   glassTranslucency: number;
   glassFrost: number;
@@ -45,11 +51,16 @@ const DEFAULT_SETTINGS: Settings = {
   seasonMode: 'auto',
   periods: [],
   lastImportAt: 0,
+  importedScheduleTerms: [],
   showLabCourses: true,
   disclaimerAccepted: '',
   themeMode: 'system',
   uiStyle: 'classic',
   themeAccent: 'blue',
+  themeAccentSource: 'preset',
+  themeAccentCustomHex: '#298ACF',
+  themeAccentRandomId: 'blue',
+  themeAccentRandomAt: 0,
   glassEnabled: true,
   glassTranslucency: 50,
   glassFrost: 50,
@@ -126,15 +137,39 @@ export async function getCourseTerms(): Promise<string[]> {
   return rows.map((r) => r.term);
 }
 
+function importSlotKey(c: Course): string {
+  return JSON.stringify([c.name.trim(), c.day, c.startSection, c.endSection, c.teacher.trim(), c.room.trim()]);
+}
+
 export async function replaceCourses(term: string, kind: Course['kind'], courses: Course[]): Promise<void> {
   if (!term.trim()) throw new Error('课程学期为空，已拒绝写入');
   const db = await initDatabase();
   await db.withTransactionAsync(async () => {
+    // 同一时段也可能分单双周。同名课程不能互相覆盖，匹配后复用行 ID 供撤销记录定位。
+    const previous = new Map<string, Course[]>();
+    if (courses.length) {
+      const rows = await db.getAllAsync<CourseRow>(
+        'SELECT * FROM courses WHERE term = ? AND kind = ? AND is_custom = 0',
+        [term, kind],
+      );
+      for (const row of rows) {
+        const old = rowToCourse(row);
+        const key = importSlotKey(old);
+        const group = previous.get(key) ?? [];
+        group.push(old);
+        previous.set(key, group);
+      }
+    }
     await db.runAsync('DELETE FROM courses WHERE term = ? AND kind = ? AND is_custom = 0', [term, kind]);
     for (const c of courses) {
+      const group = previous.get(importSlotKey(c));
+      const matchIndex = group?.findIndex((old) => old.weeks.some((w) => c.weeks.includes(w))) ?? -1;
+      const old = matchIndex >= 0 ? group?.splice(matchIndex, 1)[0] : undefined;
+      const colorIndex = old?.colorIndex ?? c.colorIndex;
+      const weekColors = compactWeekColors(c.weeks, colorIndex, old?.weekColors ?? c.weekColors);
       await db.runAsync(
-        `INSERT INTO courses (term, name, teacher, room, day, start_section, end_section, weeks, kind, color_index, is_custom)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO courses (term, name, teacher, room, day, start_section, end_section, weeks, kind, color_index, is_custom, week_colors, id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           term,
           c.name,
@@ -145,10 +180,18 @@ export async function replaceCourses(term: string, kind: Course['kind'], courses
           c.endSection,
           c.weeks.join(','),
           kind,
-          c.colorIndex,
+          colorIndex,
           c.isCustom ? 1 : 0,
+          serializeWeekColors({ ...c, weekColors }),
+          old?.id ?? null,
         ],
       );
+    }
+    // 与课程一起提交。用户之后停掉或删除最后一节课，也不应再次看到首次引导。
+    if (courses.some((course) => !course.isCustom)) {
+      const saved = await getSetting('importedScheduleTerms');
+      const terms = Array.isArray(saved) ? saved : [];
+      if (!terms.includes(term)) await setSetting('importedScheduleTerms', [...terms, term]);
     }
   });
 }
@@ -207,11 +250,12 @@ export async function clearAllData(): Promise<void> {
     await db.runAsync('DELETE FROM courses');
     await db.runAsync('DELETE FROM scores');
     await db.runAsync('DELETE FROM exams');
-    await db.runAsync('DELETE FROM import_logs');
-    for (const k of ['currentTerm', 'termStart', 'termStartTerm', 'profile', 'lastImportAt', 'scheduleChangeLog']) {
-      await db.runAsync('DELETE FROM settings WHERE key = ?', [k]);
-    }
+    await setSetting('importedScheduleTerms', []);
   });
+  await setSetting('profile', null);
+  await setSetting('currentTerm', '');
+  await setSetting('lastImportAt', 0);
+  await setSetting('scheduleChangeLog', []);
 }
 
 export async function addImportLog(kind: string, itemCount: number, status: 'ok' | 'fail', message = ''): Promise<void> {
@@ -234,6 +278,7 @@ interface CourseRow {
   weeks: string;
   kind: string;
   color_index: number;
+  week_colors?: string | null;
   is_custom?: number;
 }
 
@@ -270,6 +315,7 @@ interface ExamRow {
 }
 
 function rowToCourse(r: CourseRow): Course {
+  const weeks = r.weeks ? r.weeks.split(',').map(Number).filter((n) => Number.isFinite(n) && n > 0) : [];
   return {
     id: r.id,
     term: r.term,
@@ -279,9 +325,10 @@ function rowToCourse(r: CourseRow): Course {
     day: r.day,
     startSection: r.start_section,
     endSection: r.end_section,
-    weeks: r.weeks ? r.weeks.split(',').map(Number).filter((n) => n > 0) : [],
+    weeks,
     kind: r.kind === 'lab' ? 'lab' : 'theory',
     colorIndex: r.color_index,
+    weekColors: readWeekColors(r.week_colors, weeks, r.color_index),
     isCustom: Boolean(r.is_custom),
   };
 }

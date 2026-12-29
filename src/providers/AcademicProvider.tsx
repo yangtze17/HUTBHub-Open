@@ -35,6 +35,7 @@ const INITIAL: Omit<AcademicSnapshot, 'refresh'> = {
   hasCustomPeriods: false,
   periods: periodsForCampus('south', 'auto'),
   lastImportAt: 0,
+  hasImportedSchedule: false,
   showLabCourses: true,
 };
 
@@ -104,6 +105,9 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         hasCustomPeriods,
         periods: resolvedPeriods,
         lastImportAt: settings.lastImportAt || 0,
+        hasImportedSchedule:
+          cs.some((course) => !course.isCustom) ||
+          (Array.isArray(settings.importedScheduleTerms) && settings.importedScheduleTerms.includes(termForQuery)),
         showLabCourses: settings.showLabCourses !== false,
       };
       setState(next);

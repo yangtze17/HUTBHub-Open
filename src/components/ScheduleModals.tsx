@@ -18,7 +18,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { Course, CourseKind, ScheduleChangeKind, ScheduleChangeRecord } from '@/types';
-import { font, radius, spacing, type CourseSwatch, type ThemeColors } from '@/theme';
+import { courseSwatchForIndex, customCourseHex, encodeCourseColor, font, normalizeHexColor, radius, spacing, type CourseSwatch, type ThemeColors } from '@/theme';
 import { useTheme } from '@/providers/ThemeProvider';
 import { useAcademicSnapshot } from '@/providers/AcademicProvider';
 import { WEEKDAY_LABELS, weeksText } from '@/services/academic';
@@ -165,7 +165,7 @@ export function CourseActionSheet({
   const activeCourse = courses[selectedIdx] ?? courses[0] ?? null;
   if (!activeCourse) return null;
 
-  const palette: CourseSwatch = coursePalette[activeCourse.colorIndex % coursePalette.length];
+  const palette: CourseSwatch = courseSwatchForIndex(activeCourse.colorIndex, coursePalette);
   const hasThisWeek = activeCourse.weeks.includes(contextWeek);
   const futureCount = activeCourse.weeks.filter((w) => w >= contextWeek).length;
   const weekdayLabel = WEEKDAY_LABELS[activeCourse.day - 1] ?? '';
@@ -449,7 +449,7 @@ export function ScheduleManageModal({
       ) : (
         <ScrollView style={styles.manageCourseScroll} contentContainerStyle={styles.manageCourseList} showsVerticalScrollIndicator={false}>
           {list.map((c) => {
-            const palette: CourseSwatch = coursePalette[c.colorIndex % coursePalette.length];
+            const palette: CourseSwatch = courseSwatchForIndex(c.colorIndex, coursePalette);
             const cleanRoom = (c.room || '').trim().replace(/^@+/, '');
             return (
               <Pressable
@@ -532,6 +532,7 @@ export function CourseEditorModal({
   const [weeks, setWeeks] = useState<number[]>([]);
   const [weeksInput, setWeeksInput] = useState('1-16');
   const [colorIndex, setColorIndex] = useState<number>(0);
+  const [customHex, setCustomHex] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -550,7 +551,8 @@ export function CourseEditorModal({
       const norm = normalizeWeeksList(c.weeks, maxWeek);
       setWeeks(norm);
       setWeeksInput(formatWeeksInputText(norm));
-      setColorIndex(((c.colorIndex % coursePalette.length) + coursePalette.length) % coursePalette.length);
+      setColorIndex(c.colorIndex);
+      setCustomHex(customCourseHex(c.colorIndex) ?? '');
     } else {
       const defStart = Math.min(maxSec, Math.max(1, seed.defaultStartSection ?? 1));
       const defEnd = Math.min(maxSec, Math.max(defStart, seed.defaultEndSection ?? Math.min(maxSec, defStart + 1)));
@@ -565,6 +567,7 @@ export function CourseEditorModal({
       setWeeks(defWeeks);
       setWeeksInput(formatWeeksInputText(defWeeks));
       setColorIndex(Math.floor(Math.random() * coursePalette.length));
+      setCustomHex('');
     }
     setError(null);
     setSaving(false);
@@ -605,6 +608,12 @@ export function CourseEditorModal({
       setError('请至少选择 1 个上课周次（如 1-16）');
       return;
     }
+    const normalizedCustom = normalizeHexColor(customHex);
+    if (customHex.trim() && !normalizedCustom) {
+      setError('请输入有效的 HEX 颜色，例如 #A7C7E7');
+      return;
+    }
+    const finalColorIndex = normalizedCustom ? encodeCourseColor(normalizedCustom) ?? colorIndex : colorIndex;
     setSaving(true);
     setError(null);
     try {
@@ -618,7 +627,7 @@ export function CourseEditorModal({
         endSection: Math.max(startSection, endSection),
         weeks: finalWeeks,
         kind,
-        colorIndex,
+        colorIndex: finalColorIndex,
       });
       hapticSuccess();
       onClose();
@@ -916,6 +925,7 @@ export function CourseEditorModal({
                     onPress={() => {
                       hapticTick();
                       setColorIndex(idx);
+                      setCustomHex('');
                     }}
                     style={[
                       styles.swatchDot,
@@ -928,6 +938,34 @@ export function CourseEditorModal({
                 );
               })}
             </View>
+            <View style={styles.customColorRow}>
+              <TextInput
+                value={customHex}
+                onChangeText={(value) => {
+                  setCustomHex(value.toUpperCase());
+                  const normalized = normalizeHexColor(value);
+                  if (normalized) {
+                    const encoded = encodeCourseColor(normalized);
+                    if (encoded != null) setColorIndex(encoded);
+                  }
+                  if (error) setError(null);
+                }}
+                placeholder="自定义 HEX 颜色，如 #A7C7E7"
+                placeholderTextColor={colors.faint}
+                autoCapitalize="characters"
+                autoCorrect={false}
+                maxLength={7}
+                style={[styles.input, styles.colorInput]}
+                accessibilityLabel="自定义颜色"
+              />
+              <View
+                style={[
+                  styles.customColorPreview,
+                  { backgroundColor: courseSwatchForIndex(colorIndex, coursePalette).bg },
+                ]}
+              />
+            </View>
+            <Text style={styles.colorHint}>支持 3 位或 6 位 HEX 颜色</Text>
           </View>
         </ScrollView>
 
@@ -2257,6 +2295,29 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
       width: 12,
       height: 12,
       borderRadius: 6,
+    },
+    customColorRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      marginTop: 10,
+    },
+    colorInput: {
+      flex: 1,
+      height: 38,
+      fontSize: 13,
+    },
+    customColorPreview: {
+      width: 38,
+      height: 38,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: colors.line,
+    },
+    colorHint: {
+      marginTop: 6,
+      fontSize: 11.5,
+      color: colors.muted,
     },
     stepperRow: {
       flexDirection: 'row',

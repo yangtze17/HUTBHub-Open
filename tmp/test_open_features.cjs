@@ -76,6 +76,7 @@ const mockDb = {
         kind: params[9],
         color_index: Number(params[10]),
         is_custom: Number(params[11] ?? 0),
+        week_colors: params[12] ?? null,
       };
       const idx = memCourses.findIndex((r) => r.id === row.id);
       if (idx >= 0) memCourses[idx] = row;
@@ -83,9 +84,11 @@ const mockDb = {
       return { changes: 1, lastInsertRowId: row.id };
     }
     if (trimmed.startsWith('INSERT INTO courses')) {
-      autoId += 1;
+      const explicitId = params.length >= 13 && params[12] != null ? Number(params[12]) : null;
+      const id = explicitId ?? ++autoId;
+      if (id > autoId) autoId = id;
       const row = {
-        id: autoId,
+        id,
         term: params[0],
         name: params[1],
         teacher: params[2],
@@ -97,12 +100,14 @@ const mockDb = {
         kind: params[8],
         color_index: Number(params[9]),
         is_custom: Number(params[10] ?? 0),
+        week_colors: params.length >= 12 ? (params[11] ?? null) : null,
       };
       memCourses.push(row);
       return { changes: 1, lastInsertRowId: row.id };
     }
     if (trimmed.startsWith('UPDATE courses')) {
-      const targetId = Number(params[11]);
+      const hasWeekColors = trimmed.includes('week_colors');
+      const targetId = Number(hasWeekColors ? params[12] : params[11]);
       const idx = memCourses.findIndex((r) => r.id === targetId);
       if (idx >= 0) {
         memCourses[idx] = {
@@ -118,6 +123,7 @@ const mockDb = {
           kind: params[8],
           color_index: Number(params[9]),
           is_custom: Number(params[10] ?? 0),
+          week_colors: hasWeekColors ? (params[11] ?? null) : memCourses[idx].week_colors ?? null,
         };
       }
       return { changes: 1, lastInsertRowId: targetId };
@@ -297,11 +303,11 @@ test('嵌入式 HUTB AI（基于 GPL-3.0 Agora）、三套风格、8 色色盘�
   const drawer = readText('src/providers/DrawerProvider.tsx');
   assert.match(drawer, /label="AI 对话"/);
   assert.match(drawer, /openNativeAgora\(\)/);
-  assert.match(drawer, /<UiStyleControl compact \/>/);
-  assert.match(drawer, /<ThemeAccentControl compact \/>/);
-  assert.match(drawer, /<GlassTuningControl compact \/>/);
+  assert.match(drawer, /label="设置"/);
+  assert.match(drawer, /pushPage\('\/settings'\)/);
+  assert.match(drawer, /重新导入课表/);
 
-  for (const rel of ['src/app/(tabs)/ai.tsx', 'src/app/(tabs)/profile.tsx', 'README.md']) {
+  for (const rel of ['src/app/(tabs)/ai.tsx', 'src/app/(tabs)/profile.tsx', 'src/app/settings.tsx', 'README.md']) {
     assert.match(readText(rel), /https:\/\/github\.com\/newo-ether\/Agora/);
   }
 
@@ -312,7 +318,7 @@ test('嵌入式 HUTB AI（基于 GPL-3.0 Agora）、三套风格、8 色色盘�
   assert.match(plugin, /minSdkVersion 26/);
   assert.match(plugin, /-keep class com\.newoether\.agora\.MainActivity/);
 
-  // 2. 3 UI styles + 8 accent themes + 轻盈灵动 / 晴空蓝
+  // 2. 3 UI styles + 4-mode accent themes (8 presets / 24h / custom / wallpaper) + 轻盈灵动 / 晴空蓝
   assert.equal(theme.TELEGRAM_ACCENT_PRESETS.length, 8);
   assert.equal(theme.shadow.card.elevation, 0);
   const emeraldLight = theme.paletteForTheme('light', 'telegram', 'emerald');
@@ -327,17 +333,23 @@ test('嵌入式 HUTB AI（基于 GPL-3.0 Agora）、三套风格、8 色色盘�
   assert.match(themeSrc, /label: '晴空蓝'/);
   assert.doesNotMatch(themeSrc, /电报蓝/);
 
+  const settingsPage = readText('src/app/settings.tsx');
+  assert.match(settingsPage, /<UiStyleControl/);
+  assert.match(settingsPage, /<ThemeAccentControl/);
+  assert.match(settingsPage, /<GlassTuningControl/);
+  assert.match(settingsPage, /已切换为轻盈灵动风格/);
+  assert.doesNotMatch(settingsPage, /\bTelegram\b/);
+
   const profile = readText('src/app/(tabs)/profile.tsx');
-  assert.match(profile, /<UiStyleControl/);
-  assert.match(profile, /<ThemeAccentControl/);
-  assert.match(profile, /<GlassTuningControl/);
-  assert.match(profile, /已切换为轻盈灵动风格/);
+  assert.match(profile, /router\.push\('\/settings'\)/);
   assert.doesNotMatch(profile, /\bTelegram\b/);
 
-  // 3. Native 120fps CourseDetailOverlay + WindowInsetsControllerCompat + import progress overlay
+  // 3. Native 120fps Spring CourseDetailOverlay + Wallpaper Accent + AI Clockwork Art + Postmark + Per-week Course Colors
   const overlay = readText('native-android/java/com/meoo/hutbhub/open/glass/CourseDetailOverlay.kt');
   assert.match(overlay, /package com\.meoo\.hutbhub\.open\.glass/);
   assert.match(overlay, /internal object CourseDetailOverlayController/);
+  assert.match(overlay, /SpringCurveInterpolator/);
+  assert.match(overlay, /buildDimensionalCardBackground/);
   assert.match(overlay, /View\.LAYER_TYPE_HARDWARE/);
   assert.match(overlay, /addOnPreDrawListener/);
   assert.match(overlay, /OnBackPressedCallback/);
@@ -346,8 +358,28 @@ test('嵌入式 HUTB AI（基于 GPL-3.0 Agora）、三套风格、8 色色盘�
   assert.match(nativeMod, /WindowInsetsControllerCompat/);
   assert.match(nativeMod, /fun showCourseDetail\(/);
   assert.match(nativeMod, /fun openAgoraActivity\(/);
+  assert.match(nativeMod, /fun getWallpaperAccentColor\(/);
+  assert.match(nativeMod, /"wallpaperAccentHex" to/);
   assert.match(nativeMod, /"glassTranslucency" to/);
   assert.match(nativeMod, /"themeAccent" to/);
+
+  const byokArt = readText('native-android/agora-embedded/app/src/main/java/com/newoether/agora/ui/onboarding/ByokIllustration.kt');
+  assert.match(byokArt, /ClockworkArt/);
+  const postmark = readText('src/components/CampusPostmark.tsx');
+  assert.match(postmark, /brand-mark\.png/);
+  assert.match(postmark, /课间邮局/);
+
+  const courseColors = require('../src/services/courseColors.ts');
+  const encoded = theme.encodeCourseColor('#A7C7E7');
+  assert.equal(theme.customCourseHex(encoded), '#A7C7E7');
+  assert.equal(
+    courseColors.courseColorForWeek({ colorIndex: 2, weekColors: { 5: encoded } }, 5),
+    encoded,
+  );
+  assert.equal(
+    courseColors.courseColorForWeek({ colorIndex: 2, weekColors: { 5: encoded } }, 6),
+    2,
+  );
 
   const imp = readText('src/app/import.tsx');
   assert.match(imp, /ImportProgressOverlay|ImportMinimizedPill/);

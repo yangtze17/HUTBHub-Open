@@ -3,6 +3,7 @@ package com.meoo.hutbhub.open.nativebridge
 import android.Manifest
 import android.app.Activity
 import android.app.AppOpsManager
+import android.app.WallpaperManager
 import android.appwidget.AppWidgetManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
@@ -155,16 +156,61 @@ class HutbNativeModule(private val reactCtx: ReactApplicationContext) :
 
   override fun getConstants(): MutableMap<String, Any> {
     val prefs = reactCtx.getSharedPreferences(BOOT_PREFS, Context.MODE_PRIVATE)
+    val (wallHex, wallKind) = readWallpaperAccentInfo()
     return hashMapOf(
       "disclaimerAccepted" to (prefs.getString("disclaimerAccepted", "") ?: ""),
       "themeMode" to (prefs.getString("themeMode", "system") ?: "system"),
       "uiStyle" to (prefs.getString("uiStyle", "classic") ?: "classic"),
       "themeAccent" to (prefs.getString("themeAccent", "blue") ?: "blue"),
+      "themeAccentSource" to (prefs.getString("themeAccentSource", "preset") ?: "preset"),
+      "themeAccentCustomHex" to (prefs.getString("themeAccentCustomHex", "#298ACF") ?: "#298ACF"),
+      "themeAccentRandomId" to (prefs.getString("themeAccentRandomId", "blue") ?: "blue"),
+      "themeAccentRandomAt" to (prefs.getString("themeAccentRandomAt", "0") ?: "0"),
+      "wallpaperAccentHex" to wallHex,
+      "wallpaperAccentKind" to wallKind,
+      "supportsWallpaperColor" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1),
       "glassEnabled" to (prefs.getString("glassEnabled", "1") ?: "1"),
       "glassTranslucency" to (prefs.getString("glassTranslucency", "50") ?: "50"),
       "glassFrost" to (prefs.getString("glassFrost", "50") ?: "50"),
       "supportsLiquidGlass" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU),
     )
+  }
+
+  /**
+   * 免权限读取系统桌面壁纸主题主色：
+   *  - Android 12+ (API 31+)：优先读取系统 Material You / Monet 动态主色 `android.R.color.system_accent1_500`；
+   *  - Android 8.1–11 (API 27–30) 或兜底：通过 `WallpaperManager.getWallpaperColors(FLAG_SYSTEM)` 提取壁纸主色。
+   */
+  private fun readWallpaperAccentInfo(): Pair<String, String> {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      val monet = runCatching {
+        ContextCompat.getColor(reactCtx, android.R.color.system_accent1_500)
+      }.getOrNull()
+      if (monet != null && (monet and 0xFFFFFF) != 0) {
+        return String.format(Locale.US, "#%06X", monet and 0xFFFFFF) to "monet"
+      }
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      val wallColor = runCatching {
+        val wm = WallpaperManager.getInstance(reactCtx)
+        wm?.getWallpaperColors(WallpaperManager.FLAG_SYSTEM)?.primaryColor?.toArgb()
+      }.getOrNull()
+      if (wallColor != null && (wallColor and 0xFFFFFF) != 0) {
+        return String.format(Locale.US, "#%06X", wallColor and 0xFFFFFF) to "wallpaper"
+      }
+    }
+    return "" to "none"
+  }
+
+  @ReactMethod
+  fun getWallpaperAccentColor(promise: Promise) {
+    val (hex, kind) = readWallpaperAccentInfo()
+    val map = Arguments.createMap().apply {
+      putBoolean("supported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1)
+      putString("hex", hex)
+      putString("kind", kind)
+    }
+    promise.resolve(map)
   }
 
   @ReactMethod

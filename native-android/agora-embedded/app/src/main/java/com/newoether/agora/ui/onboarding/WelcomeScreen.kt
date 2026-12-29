@@ -110,6 +110,7 @@ private fun resolveVideoRes(isDarkTheme: Boolean, darkResId: Int?, lightResId: I
     if (isDarkTheme) darkResId else lightResId ?: darkResId
 
 // Page indices
+private const val PAGE_BYOK = 1
 private const val PAGE_PROVIDER = 2
 private const val PAGE_API_KEY = 3
 private const val PAGE_MODEL_CONFIG = 5
@@ -260,8 +261,7 @@ fun WelcomeScreen(
     val pages = listOf(
         WelcomePage(stringResource(R.string.onboarding_welcome_title), stringResource(R.string.onboarding_welcome_desc),
             R.raw.welcome_video_1, R.raw.welcome_video_1_light),
-        WelcomePage(stringResource(R.string.onboarding_byok_title), stringResource(R.string.onboarding_byok_desc),
-            R.raw.welcome_video_2, R.raw.welcome_video_2_light),
+        WelcomePage(stringResource(R.string.onboarding_byok_title), stringResource(R.string.onboarding_byok_desc)),
         WelcomePage(stringResource(R.string.onboarding_provider_title), stringResource(R.string.onboarding_provider_desc)),
         WelcomePage(stringResource(R.string.onboarding_api_key_title), stringResource(R.string.onboarding_api_key_desc)),
         WelcomePage(stringResource(R.string.onboarding_model_video_title), stringResource(R.string.onboarding_model_video_desc),
@@ -432,6 +432,11 @@ fun WelcomeScreen(
                         // Main content area (video or config card)
                         Box(Modifier.fillMaxWidth().weight(1.8f), contentAlignment = Alignment.Center) {
                             when (index) {
+                                PAGE_BYOK -> ByokIllustration(
+                                    active = pagerState.settledPage == PAGE_BYOK && !exiting,
+                                    playLabel = stringResource(R.string.play),
+                                    modifier = Modifier.padding(horizontal = 16.dp).alpha(contentAlpha),
+                                )
                                 PAGE_PROVIDER -> ProviderPage(
                                     providers = allProviders,
                                     selected = selectedProvider,

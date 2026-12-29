@@ -2,13 +2,13 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import {
   Animated,
   BackHandler,
-  Dimensions,
   Image,
   PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -31,14 +31,8 @@ import { useAcademicData } from '@/hooks/useAcademicData';
 import { useImport } from '@/services/importContext';
 import { Icon } from '@/components/Icon';
 import { AmbientBackdrop, BackdropSource, LiquidGlass } from '@/components/LiquidGlass';
-import { SpringModal, SpringPressable } from '@/components/Motion';
-import {
-  GlassTuningControl,
-  QuickThemeOrb,
-  ThemeAccentControl,
-  ThemeModeControl,
-  UiStyleControl,
-} from '@/components/ThemeModeControl';
+import { SpringModal, SpringPressable, useReducedMotion } from '@/components/Motion';
+import { QuickThemeOrb } from '@/components/ThemeModeControl';
 import { hapticLongPress, hapticSuccess, hapticTick } from '@/services/haptics';
 import { openNativeAgora } from '@/services/nativeBridge';
 
@@ -72,6 +66,7 @@ export function DrawerMenuButton() {
       scaleTo={0.86}
       accessibilityRole="button"
       accessibilityLabel="打开侧边栏导航"
+      hitSlop={4}
       style={styles.menuBtnShadow}
     >
       <LiquidGlass variant="button" backdrop="ambient" interactive cornerRadius={21} style={styles.menuBtn}>
@@ -82,11 +77,10 @@ export function DrawerMenuButton() {
 }
 
 /**
- * Telegram 风格左侧覆层侧边栏（严格遵守主从物理层级）：
- *  - 主页始终稳固停留在底层原位，不缩小、不平移，保持绝对主体感；
- *  - 侧边栏作为附属副面板，以 Q 弹弹性物理轨迹从屏幕左侧滑出覆盖在主页上方，
- *    同时主页上方浮起柔和半透明遮罩，支持左边缘 1:1 跟手划出与左滑收起；
- *  - 底部安全区充分抬升，避免任何按钮与系统手势导航条重叠。
+ * 悬浮左侧覆层侧边栏：
+ *  - 主页始终稳固停留在底层原位，不缩小、不平移；
+ *  - 支持左边缘跟手滑出与松手速度停靠，适配减弱动态效果；
+ *  - 独立「设置」入口直达统一设置页，底部动态显示首次导入 / 重新导入课表。
  */
 export function DrawerShell({ children }: { children: React.ReactNode }) {
   const insets = useSafeAreaInsets();
@@ -94,18 +88,23 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const data = useAcademicData();
   const { start, progress } = useImport();
-  const { colors, isDark, isTelegram, glassEnabled, glassTranslucency, glassFrost } = useTheme();
+  const { colors, isDark, isTelegram } = useTheme();
   const styles = useMemo(() => makeStyles(colors, isDark), [colors, isDark]);
 
-  const screenWidth = Dimensions.get('window').width;
-  const drawerWidth = Math.min(312, Math.max(276, Math.round(screenWidth * 0.8)));
+  const { width: screenWidth, fontScale } = useWindowDimensions();
+  const drawerWidth = Math.min(screenWidth - 20, 312, Math.max(276, Math.round(screenWidth * 0.8)));
+  const travel = drawerWidth + 20;
+  const reduced = useReducedMotion();
+  const scheduleLabel = data.hasImportedSchedule ? '重新导入课表' : '导入教务课表';
+  const importingSchedule = progress.active && progress.task === 'schedule';
+  const importingLab = progress.active && progress.task === 'lab';
 
   const [isOpen, setIsOpen] = useState(false);
   const isOpenRef = useRef(false);
   const anim = useRef(new Animated.Value(0)).current;
+  const drag = useRef<{ from: number | null; dx: number; lastMove: number } | null>(null);
   const [pinnedItems, setPinnedItems] = useState<HomePinKey[]>([...DEFAULT_HOME_PINS]);
   const [pinModalKey, setPinModalKey] = useState<HomePinKey | null>(null);
-  const [showGlassTuning, setShowGlassTuning] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -143,20 +142,27 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   const animateTo = useCallback(
-    (target: 0 | 1) => {
+    (target: 0 | 1, velocity = 0) => {
+      drag.current = null;
       const changed = isOpenRef.current !== (target === 1);
       isOpenRef.current = target === 1;
       setIsOpen(target === 1);
       if (changed) hapticTick();
+      if (reduced) {
+        anim.setValue(target);
+        return;
+      }
       Animated.spring(anim, {
         toValue: target,
-        stiffness: target === 1 ? 265 : 335,
-        damping: target === 1 ? 22 : 28,
-        mass: target === 1 ? 0.88 : 0.8,
+        velocity,
+        stiffness: target === 1 ? 285 : 350,
+        damping: target === 1 ? 29 : 32,
+        mass: 0.85,
+        overshootClamping: true,
         useNativeDriver: true,
       }).start();
     },
-    [anim],
+    [anim, reduced],
   );
 
   const open = useCallback(() => animateTo(1), [animateTo]);
@@ -182,23 +188,38 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
           if (!isOpenRef.current) return g.x0 <= 30 && g.dx > 12;
           return g.dx < -12;
         },
+        onPanResponderGrant: () => {
+          const gesture = { from: null as number | null, dx: 0, lastMove: 0 };
+          drag.current = gesture;
+          anim.stopAnimation((value) => {
+            if (drag.current !== gesture) return;
+            gesture.from = value;
+            anim.setValue(Math.max(0, Math.min(1, value + gesture.dx / travel)));
+          });
+        },
         onPanResponderMove: (_, g) => {
-          const base = isOpenRef.current ? 1 : 0;
-          const next = Math.max(0, Math.min(1, base + g.dx / drawerWidth));
-          anim.setValue(next);
+          const gesture = drag.current;
+          if (!gesture) return;
+          gesture.dx = g.dx;
+          gesture.lastMove = Date.now();
+          if (gesture.from !== null) {
+            anim.setValue(Math.max(0, Math.min(1, gesture.from + g.dx / travel)));
+          }
         },
         onPanResponderRelease: (_, g) => {
-          if (!isOpenRef.current) {
-            animateTo(g.dx > 48 || g.vx > 0.3 ? 1 : 0);
-          } else {
-            animateTo(g.dx < -44 || g.vx < -0.3 ? 0 : 1);
-          }
+          const from = drag.current?.from ?? (isOpenRef.current ? 1 : 0);
+          const position = Math.max(0, Math.min(1, from + g.dx / travel));
+          const idleMs = Date.now() - (drag.current?.lastMove ?? 0);
+          const fade = Math.max(0, Math.min(1, (100 - idleMs) / 70));
+          const velocity = Number.isFinite(g.vx) ? Math.max(-5, Math.min(5, (g.vx * 1000) / travel)) * fade : 0;
+          const threshold = isOpenRef.current ? 0.68 : 0.32;
+          animateTo(position + velocity * 0.16 > threshold ? 1 : 0, velocity);
         },
         onPanResponderTerminate: () => {
           animateTo(isOpenRef.current ? 1 : 0);
         },
       }),
-    [anim, animateTo, drawerWidth],
+    [anim, animateTo, travel],
   );
 
   const navigateTab = useCallback(
@@ -210,7 +231,7 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
   );
 
   const pushPage = useCallback(
-    (href: '/express' | '/toolbox' | '/widgets') => {
+    (href: '/express' | '/toolbox' | '/widgets' | '/settings') => {
       close();
       router.push(href);
     },
@@ -225,10 +246,10 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
     [close, start],
   );
 
-  // 侧边栏从屏幕左外侧弹性滑出覆盖在主页上，主页本身稳如磐石
   const drawerTranslateX = anim.interpolate({
     inputRange: [0, 1],
-    outputRange: [-drawerWidth - 20, 0],
+    outputRange: [-travel, 0],
+    extrapolate: 'clamp',
   });
   const scrimOpacity = anim.interpolate({
     inputRange: [0, 1],
@@ -247,7 +268,9 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
             ? '/life'
             : pathname.startsWith('/profile')
               ? '/profile'
-              : '';
+              : pathname.startsWith('/settings')
+                ? '/settings'
+                : '';
 
   const tintOf = useCallback(
     (tint: HomePinTint): { bg: string; fg: string } => {
@@ -273,17 +296,16 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
   return (
     <DrawerContext.Provider value={api}>
       <View style={styles.container} {...panResponder.panHandlers}>
-        {/* Layer 0（严格同级背景源 "ambient"）：全屏丝绸流光液态壁纸 */}
         <AmbientBackdrop asSource />
 
-        {/* Layer 1（严格同级背景源 "main"）：主页面容器，供悬浮抽屉实时折射页面内容 */}
         <BackdropSource sourceId="main" style={styles.mainCanvas}>
           {children}
         </BackdropSource>
 
-        {/* 中层遮罩：抽屉打开时柔和压暗主页，点击空白处弹回关闭 */}
         <Animated.View
           pointerEvents={isOpen ? 'auto' : 'none'}
+          importantForAccessibility={isOpen ? 'auto' : 'no-hide-descendants'}
+          accessibilityElementsHidden={!isOpen}
           style={[styles.scrim, { opacity: scrimOpacity }]}
         >
           <Pressable
@@ -294,9 +316,11 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
           />
         </Animated.View>
 
-        {/* Layer 2（严格同级浮层）：Glasmio 悬浮圆角液态玻璃侧边抽屉 */}
         <Animated.View
           pointerEvents={isOpen ? 'auto' : 'none'}
+          importantForAccessibility={isOpen ? 'auto' : 'no-hide-descendants'}
+          accessibilityElementsHidden={!isOpen}
+          accessibilityViewIsModal={isOpen}
           style={[
             styles.drawerShadow,
             {
@@ -351,162 +375,136 @@ export function DrawerShell({ children }: { children: React.ReactNode }) {
               </SpringPressable>
             </View>
 
-          <ScrollView
-            style={styles.drawerScroll}
-            contentContainerStyle={styles.drawerScrollBody}
-            showsVerticalScrollIndicator={false}
-          >
-            <View style={styles.sectionBlock}>
-              <DrawerRow
-                icon="home"
-                label="今日"
-                tintBg={colors.primarySoft}
-                tintFg={colors.primary}
-                active={activeNav === '/'}
-                onPress={() => navigateTab('/')}
-              />
-              <DrawerRow
-                icon="calendar"
-                label="课表"
-                tintBg={colors.tealSoft}
-                tintFg={colors.teal}
-                active={activeNav === '/schedule'}
-                onPress={() => navigateTab('/schedule')}
-              />
-              <DrawerRow
-                icon="spark"
-                label="AI 对话"
-                tintBg={colors.primarySoft}
-                tintFg={colors.primary}
-                active={activeNav === '/ai'}
-                onPress={() => {
-                  close();
-                  void openNativeAgora().then((ok) => {
-                    if (!ok) router.replace('/ai');
-                  });
-                }}
-              />
-              <DrawerRow
-                icon="globe"
-                label="生活"
-                tintBg={colors.goldSoft}
-                tintFg={colors.gold}
-                active={activeNav === '/life'}
-                onPress={() => navigateTab('/life')}
-              />
-              <DrawerRow
-                icon="settings"
-                label="我的与校历"
-                tintBg={colors.surfaceAlt}
-                tintFg={colors.inkSoft}
-                active={activeNav === '/profile'}
-                onPress={() => navigateTab('/profile')}
-              />
-            </View>
-
-            <View style={styles.divider} />
-
-            <View style={styles.sectionBlock}>
-              <DrawerRow
-                icon="package"
-                label="取快递"
-                tintBg={colors.crimsonSoft}
-                tintFg={colors.crimson}
-                pinned={pinnedItems.includes('express')}
-                onPress={() => pushPage('/express')}
-                onLongPress={() => openPinPrompt('express')}
-              />
-              <DrawerRow
-                icon="toolbox"
-                label="百宝箱"
-                tintBg={colors.primarySoft}
-                tintFg={colors.primary}
-                pinned={pinnedItems.includes('toolbox')}
-                onPress={() => pushPage('/toolbox')}
-                onLongPress={() => openPinPrompt('toolbox')}
-              />
-              <DrawerRow
-                icon="widgets"
-                label="桌面小组件"
-                tintBg={colors.tealSoft}
-                tintFg={colors.teal}
-                pinned={pinnedItems.includes('widgets')}
-                onPress={() => pushPage('/widgets')}
-                onLongPress={() => openPinPrompt('widgets')}
-              />
-            </View>
-
-            <Text style={styles.pinHintText}>长按上方功能可固定到「今日」主页</Text>
-          </ScrollView>
-
-          <View style={styles.footerActions}>
-            <ThemeModeControl compact />
-            <UiStyleControl compact />
-            <ThemeAccentControl compact />
-            {glassEnabled && (
-              <View style={styles.glassTuneWrap}>
-                <SpringPressable
+            <ScrollView
+              style={styles.drawerScroll}
+              contentContainerStyle={styles.drawerScrollBody}
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.sectionBlock}>
+                <DrawerRow
+                  icon="home"
+                  label="今日"
+                  tintBg={colors.primarySoft}
+                  tintFg={colors.primary}
+                  active={activeNav === '/'}
+                  onPress={() => navigateTab('/')}
+                />
+                <DrawerRow
+                  icon="calendar"
+                  label="课表"
+                  tintBg={colors.tealSoft}
+                  tintFg={colors.teal}
+                  active={activeNav === '/schedule'}
+                  onPress={() => navigateTab('/schedule')}
+                />
+                <DrawerRow
+                  icon="spark"
+                  label="AI 对话"
+                  tintBg={colors.primarySoft}
+                  tintFg={colors.primary}
+                  active={activeNav === '/ai'}
                   onPress={() => {
-                    hapticTick();
-                    setShowGlassTuning((prev) => !prev);
+                    close();
+                    void openNativeAgora().then((ok) => {
+                      if (!ok) router.replace('/ai');
+                    });
                   }}
-                  scaleTo={0.96}
-                  accessibilityRole="button"
-                  accessibilityLabel="调节液态玻璃通透度与磨砂度"
-                  style={styles.glassTuneToggle}
-                >
-                  <View style={styles.glassTuneLeft}>
-                    <Icon name="sliders" size={14} color={colors.primary} strokeWidth={2} />
-                    <Text style={styles.glassTuneTitle}>玻璃调节</Text>
-                  </View>
-                  <View style={styles.glassTuneRight}>
-                    <Text style={styles.glassTuneMeta}>
-                      通透 {glassTranslucency}% · 磨砂 {glassFrost}%
-                    </Text>
-                    <Icon
-                      name={showGlassTuning ? 'chevronUp' : 'chevronDown'}
-                      size={14}
-                      color={colors.drawerMuted}
-                      strokeWidth={2}
-                    />
-                  </View>
-                </SpringPressable>
-                {showGlassTuning && (
-                  <View style={styles.glassTuneBody}>
-                    <GlassTuningControl compact />
-                  </View>
-                )}
+                />
+                <DrawerRow
+                  icon="globe"
+                  label="生活"
+                  tintBg={colors.goldSoft}
+                  tintFg={colors.gold}
+                  active={activeNav === '/life'}
+                  onPress={() => navigateTab('/life')}
+                />
+                <DrawerRow
+                  icon="user"
+                  label="我的与校历"
+                  tintBg={colors.surfaceAlt}
+                  tintFg={colors.inkSoft}
+                  active={activeNav === '/profile'}
+                  onPress={() => navigateTab('/profile')}
+                />
+                <DrawerRow
+                  icon="settings"
+                  label="设置"
+                  tintBg={colors.primarySoft}
+                  tintFg={colors.primary}
+                  active={activeNav === '/settings'}
+                  onPress={() => pushPage('/settings')}
+                />
               </View>
-            )}
-            <View style={styles.importRow}>
-              <SpringPressable
-                disabled={progress.active}
-                onPress={() => triggerImport('schedule')}
-                scaleTo={0.94}
-                style={[styles.importBtnPrimary, progress.active && styles.cmdDisabled]}
-              >
-                <Icon name="download" size={15} color={colors.onPrimary} strokeWidth={2} />
-                <Text style={styles.importPrimaryText} numberOfLines={1}>
-                  {progress.active ? '同步中…' : '理论课表'}
-                </Text>
-              </SpringPressable>
-              <SpringPressable
-                disabled={progress.active}
-                onPress={() => triggerImport('lab')}
-                scaleTo={0.94}
-                style={[styles.importBtnGhost, progress.active && styles.cmdDisabled]}
-              >
-                <Icon name="book" size={15} color={colors.drawerInk} />
-                <Text style={styles.importGhostText} numberOfLines={1}>
-                  实验课表
-                </Text>
-              </SpringPressable>
+
+              <View style={styles.divider} />
+
+              <View style={styles.sectionBlock}>
+                <DrawerRow
+                  icon="package"
+                  label="取快递"
+                  tintBg={colors.crimsonSoft}
+                  tintFg={colors.crimson}
+                  pinned={pinnedItems.includes('express')}
+                  onPress={() => pushPage('/express')}
+                  onLongPress={() => openPinPrompt('express')}
+                />
+                <DrawerRow
+                  icon="toolbox"
+                  label="百宝箱"
+                  tintBg={colors.primarySoft}
+                  tintFg={colors.primary}
+                  pinned={pinnedItems.includes('toolbox')}
+                  onPress={() => pushPage('/toolbox')}
+                  onLongPress={() => openPinPrompt('toolbox')}
+                />
+                <DrawerRow
+                  icon="widgets"
+                  label="桌面小组件"
+                  tintBg={colors.tealSoft}
+                  tintFg={colors.teal}
+                  pinned={pinnedItems.includes('widgets')}
+                  onPress={() => pushPage('/widgets')}
+                  onLongPress={() => openPinPrompt('widgets')}
+                />
+              </View>
+
+              <Text style={styles.pinHintText}>长按上方功能可固定到「今日」主页</Text>
+            </ScrollView>
+
+            <View style={styles.footerActions}>
+              <View style={fontScale > 1.15 || drawerWidth < 270 ? styles.importStack : styles.importRow}>
+                <SpringPressable
+                  disabled={data.loading || progress.active}
+                  accessibilityLabel={data.loading ? '正在读取课表' : scheduleLabel}
+                  accessibilityHint="从教务系统导入理论课程"
+                  accessibilityState={{ busy: data.loading || importingSchedule }}
+                  onPress={() => triggerImport('schedule')}
+                  scaleTo={0.97}
+                  style={[styles.importBtnPrimary, (data.loading || progress.active) && styles.cmdDisabled]}
+                >
+                  <Icon name={data.hasImportedSchedule ? 'refresh' : 'download'} size={16} color={colors.onPrimary} strokeWidth={2} />
+                  <Text style={styles.importPrimaryText} accessibilityLiveRegion="polite">
+                    {data.loading ? '读取中…' : importingSchedule ? '导入中…' : scheduleLabel}
+                  </Text>
+                </SpringPressable>
+                <SpringPressable
+                  disabled={data.loading || progress.active}
+                  accessibilityLabel="导入实验课表"
+                  accessibilityState={{ busy: importingLab }}
+                  onPress={() => triggerImport('lab')}
+                  scaleTo={0.97}
+                  style={[styles.importBtnGhost, (data.loading || progress.active) && styles.cmdDisabled]}
+                >
+                  <Icon name="book" size={15} color={colors.drawerInk} />
+                  <Text style={styles.importGhostText} accessibilityLiveRegion="polite">
+                    {importingLab ? '导入中…' : '实验课表'}
+                  </Text>
+                </SpringPressable>
+              </View>
             </View>
-          </View>
           </LiquidGlass>
         </Animated.View>
 
-        {/* 长按侧边栏二级页面：固定 / 取消固定到「今日」主页 */}
         <SpringModal visible={pinModalKey !== null} onClose={() => setPinModalKey(null)}>
           {pinModalKey &&
             (() => {
@@ -651,18 +649,12 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
     emblemWrap: {
       width: 44,
       height: 44,
-      borderRadius: 22,
-      backgroundColor: '#FFFFFF',
-      padding: 3,
+      borderRadius: 13,
+      overflow: 'hidden',
       alignItems: 'center',
       justifyContent: 'center',
-      shadowColor: '#000',
-      shadowOpacity: isDark ? 0.25 : 0.08,
-      shadowRadius: 6,
-      shadowOffset: { width: 0, height: 2 },
-      elevation: 2,
     },
-    emblemImg: { width: 38, height: 38 },
+    emblemImg: { width: 44, height: 44 },
     brandTextWrap: { flex: 1, minWidth: 0 },
     brandName: { color: colors.drawerInk, fontSize: 16.5, fontWeight: '700' },
     brandSub: { color: colors.drawerMuted, fontSize: 12, marginTop: 2 },
@@ -784,78 +776,47 @@ const makeStyles = (colors: ThemeColors, isDark: boolean) =>
       borderTopWidth: StyleSheet.hairlineWidth,
       borderColor: colors.drawerLine,
     },
-    glassTuneWrap: {
-      borderRadius: 14,
-      backgroundColor: colors.drawerSurface,
-      overflow: 'hidden',
-    },
-    glassTuneToggle: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      paddingHorizontal: spacing.sm + 2,
-      paddingVertical: 8,
-    },
-    glassTuneLeft: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 6,
-    },
-    glassTuneTitle: {
-      fontSize: 12.5,
-      fontWeight: '600',
-      color: colors.drawerInk,
-    },
-    glassTuneRight: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 4,
-    },
-    glassTuneMeta: {
-      fontSize: 11,
-      fontWeight: '600',
-      color: colors.drawerMuted,
-      fontVariant: ['tabular-nums'],
-    },
-    glassTuneBody: {
-      paddingHorizontal: spacing.sm + 2,
-      paddingBottom: spacing.sm + 2,
-      paddingTop: 2,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderColor: colors.drawerLine,
-    },
     importRow: {
       flexDirection: 'row',
       gap: spacing.sm,
     },
+    importStack: { gap: spacing.sm },
     importBtnPrimary: {
-      flex: 1,
+      flexGrow: 1.3,
+      flexShrink: 1,
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
       gap: 6,
-      minHeight: 42,
+      minHeight: 48,
+      paddingVertical: spacing.sm,
       borderRadius: radius.pill,
       backgroundColor: colors.primary,
       paddingHorizontal: spacing.sm,
     },
     importPrimaryText: {
+      flexShrink: 1,
+      textAlign: 'center',
       color: colors.onPrimary,
       fontSize: 13.5,
       fontWeight: '600',
     },
     importBtnGhost: {
-      flex: 1,
+      flexGrow: 1,
+      flexShrink: 1,
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
       gap: 6,
-      minHeight: 42,
+      minHeight: 48,
+      paddingVertical: spacing.sm,
       borderRadius: radius.pill,
       backgroundColor: colors.drawerSurface,
       paddingHorizontal: spacing.sm,
     },
     importGhostText: {
+      flexShrink: 1,
+      textAlign: 'center',
       color: colors.drawerInk,
       fontSize: 13.5,
       fontWeight: '600',

@@ -7,6 +7,8 @@
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type ResolvedTheme = 'light' | 'dark';
 export type UiStyle = 'classic' | 'liquidGlass' | 'telegram';
+export type ThemeAccentSource = 'preset' | 'auto24h' | 'custom' | 'wallpaper';
+export const THEME_ACCENT_ROTATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export type ThemeAccentId =
   | 'blue'
   | 'emerald'
@@ -220,8 +222,157 @@ export function isThemeAccentId(v: unknown): v is ThemeAccentId {
   return TELEGRAM_ACCENT_PRESETS.some((p) => p.id === v);
 }
 
+export function isThemeAccentSource(v: unknown): v is ThemeAccentSource {
+  return v === 'preset' || v === 'auto24h' || v === 'custom' || v === 'wallpaper';
+}
+
 export function getAccentPreset(id: ThemeAccentId = 'blue'): ThemeAccentPreset {
   return TELEGRAM_ACCENT_PRESETS.find((p) => p.id === id) ?? TELEGRAM_ACCENT_PRESETS[0];
+}
+
+/** 从已有 8 套预设色中随机抽取下一套（保证不与当前色重复） */
+export function pickNextRandomAccent(currentId: ThemeAccentId, rand: () => number = Math.random): ThemeAccentId {
+  const pool = TELEGRAM_ACCENT_PRESETS.filter((p) => p.id !== currentId);
+  const idx = Math.floor(Math.max(0, Math.min(0.999999, rand())) * pool.length);
+  return (pool[idx] ?? TELEGRAM_ACCENT_PRESETS[0]).id;
+}
+
+/** 规范化任意 #RGB / #RRGGBB（允许省略 #）为标准大写 #RRGGBB */
+export function normalizeHexColor(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+    const [r, g, b] = cleaned.split('');
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return `#${cleaned}`.toUpperCase();
+  }
+  return null;
+}
+
+function clampNum(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+export function hexToRgb(hex: string): { r: number; g: number; b: number } {
+  const norm = normalizeHexColor(hex) ?? '#298ACF';
+  const n = parseInt(norm.slice(1), 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+
+export function hexToRgba(hex: string, alpha: number): string {
+  const { r, g, b } = hexToRgb(hex);
+  const a = clampNum(alpha, 0, 1);
+  return `rgba(${r}, ${g}, ${b}, ${Number(a.toFixed(2))})`;
+}
+
+export function hexToHsl(hex: string): { h: number; s: number; l: number } {
+  const { r: r255, g: g255, b: b255 } = hexToRgb(hex);
+  const r = r255 / 255;
+  const g = g255 / 255;
+  const b = b255 / 255;
+  const maxV = Math.max(r, g, b);
+  const minV = Math.min(r, g, b);
+  const l = (maxV + minV) / 2;
+  const d = maxV - minV;
+  if (d === 0) {
+    return { h: 0, s: 0, l: Math.round(l * 100) };
+  }
+  const s = l > 0.5 ? d / (2 - maxV - minV) : d / (maxV + minV);
+  let h = 0;
+  if (maxV === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (maxV === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return {
+    h: Math.round((h * 60 + 360) % 360),
+    s: Math.round(s * 100),
+    l: Math.round(l * 100),
+  };
+}
+
+export function hslToHex(hDeg: number, sPct: number, lPct: number): string {
+  const h = (((hDeg % 360) + 360) % 360) / 360;
+  const s = clampNum(sPct, 0, 100) / 100;
+  const l = clampNum(lPct, 0, 100) / 100;
+  const toByte = (v: number) =>
+    clampNum(Math.round(v * 255), 0, 255)
+      .toString(16)
+      .padStart(2, '0')
+      .toUpperCase();
+  if (s === 0) {
+    const c = toByte(l);
+    return `#${c}${c}${c}`;
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const hue2rgb = (tRaw: number) => {
+    let t = tRaw;
+    if (t < 0) t += 1;
+    if (t > 1) t -= 1;
+    if (t < 1 / 6) return p + (q - p) * 6 * t;
+    if (t < 1 / 2) return q;
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+    return p;
+  };
+  return `#${toByte(hue2rgb(h + 1 / 3))}${toByte(hue2rgb(h))}${toByte(hue2rgb(h - 1 / 3))}`;
+}
+
+export function relativeLuminance(hex: string): number {
+  const { r, g, b } = hexToRgb(hex);
+  const lin = (c: number) => {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+/**
+ * 由任意自定义色号或系统桌面壁纸主色（Material You / Monet）推导全套协调明暗主题令牌：
+ *  - 浅色模式忠实保留色相并约束亮度可读区间，亮黄等高明度色自动将按钮文字切换为深墨色；
+ *  - 深色模式自动提亮暗沉色相以确保 OLED 黑与深蓝石板底上高对比清晰度，并联动生成轻盈灵动深色底调。
+ */
+export function buildCustomAccentTone(seedHex: string, resolved: ResolvedTheme) {
+  const norm = normalizeHexColor(seedHex) ?? '#298ACF';
+  const { h, s, l } = hexToHsl(norm);
+  const isGrayscale = s <= 6;
+
+  if (resolved === 'dark') {
+    const sat = isGrayscale ? s : clampNum(Math.max(s, 36), 30, 88);
+    const lig = clampNum(l < 52 ? Math.max(l + 18, 58) : l, 56, 72);
+    const primary = hslToHex(h, sat, lig);
+    const primaryDeep = hslToHex(h, sat, clampNum(lig + 8, 62, 82));
+    const onPrimarySoft = hslToHex(h, sat, clampNum(lig + 10, 66, 86));
+    const onPrimary = relativeLuminance(primary) > 0.56 ? '#0F172A' : '#FFFFFF';
+    const bgSat = isGrayscale ? 8 : clampNum(Math.round(sat * 0.34), 10, 28);
+    return {
+      primary,
+      primaryDeep,
+      primarySoft: hexToRgba(primary, 0.18),
+      onPrimary,
+      onPrimarySoft,
+      tgBg: hslToHex(h, bgSat, 11),
+      tgSurface: hslToHex(h, Math.max(6, bgSat - 2), 15),
+      tgSurfaceAlt: hslToHex(h, Math.max(6, bgSat - 4), 19),
+    };
+  }
+
+  const sat = isGrayscale ? s : clampNum(s, 22, 94);
+  const lig = clampNum(l, 28, 56);
+  const primary = hslToHex(h, sat, lig);
+  const primaryDeep = hslToHex(h, sat, clampNum(lig - 9, 20, 48));
+  const onPrimarySoft = hslToHex(h, sat, clampNum(Math.min(lig, 42), 24, 42));
+  const onPrimary = relativeLuminance(primary) > 0.48 ? '#111827' : '#FFFFFF';
+  return {
+    primary,
+    primaryDeep,
+    primarySoft: hexToRgba(primary, 0.12),
+    onPrimary,
+    onPrimarySoft,
+    tgBg: '#EFF1F5',
+    tgSurface: '#FFFFFF',
+    tgSurfaceAlt: '#E6ECF2',
+  };
 }
 
 export interface ThemeColors {
@@ -456,6 +607,7 @@ export function paletteForTheme(
   resolved: ResolvedTheme,
   uiStyle: UiStyle = 'classic',
   accent: ThemeAccentId = 'blue',
+  customHex?: string | null,
 ): ThemeColors {
   const base =
     uiStyle === 'liquidGlass'
@@ -469,6 +621,31 @@ export function paletteForTheme(
         : resolved === 'dark'
           ? DARK_COLORS
           : LIGHT_COLORS;
+
+  const normalizedCustom = normalizeHexColor(customHex);
+  if (normalizedCustom) {
+    const tone = buildCustomAccentTone(normalizedCustom, resolved);
+    const darkSurfacePatch =
+      uiStyle === 'telegram' && resolved === 'dark'
+        ? {
+            bg: tone.tgBg,
+            surface: tone.tgSurface,
+            surfaceAlt: tone.tgSurfaceAlt,
+            drawerBg: tone.tgSurface,
+          }
+        : {};
+    return {
+      ...base,
+      ...darkSurfacePatch,
+      primary: tone.primary,
+      primaryDeep: tone.primaryDeep,
+      primarySoft: tone.primarySoft,
+      onPrimary: tone.onPrimary,
+      onPrimarySoft: tone.onPrimarySoft,
+      drawerActive: tone.primarySoft,
+      drawerActiveText: tone.onPrimarySoft,
+    };
+  }
 
   if (accent === 'blue') return base;
 
@@ -547,10 +724,102 @@ export const DARK_COURSE_PALETTE: readonly CourseSwatch[] = [
   { bg: '#3B2026', liveBg: '#542C35', fg: '#F7C9D2', roomFg: '#DA96A3', bar: '#EC6E84' },
 ] as const;
 
+/** 保持 0–15 旧色号的含义，新增浅色只追加到末尾。 */
+export const LIGHT_COURSE_SOFT_PALETTE: readonly CourseSwatch[] = [
+  { bg: '#F1F6FB', liveBg: '#DDEBF7', fg: '#244C70', roomFg: '#456783', bar: '#6B9BC3' },
+  { bg: '#F1F0F8', liveBg: '#E3E0F2', fg: '#4A4570', roomFg: '#615B86', bar: '#8A84BE' },
+  { bg: '#F7F1F1', liveBg: '#F0DFE0', fg: '#6E4248', roomFg: '#85545D', bar: '#C2858F' },
+  { bg: '#EEF5F2', liveBg: '#D9EBE3', fg: '#315D4C', roomFg: '#466B5C', bar: '#6AA88B' },
+  { bg: '#ECF7F9', liveBg: '#D4ECF0', fg: '#24515D', roomFg: '#3E6872', bar: '#59A5B4' },
+  { bg: '#F2F5FA', liveBg: '#DFE8F4', fg: '#364C68', roomFg: '#53647C', bar: '#8198B7' },
+  { bg: '#F9F3E9', liveBg: '#F3E4CE', fg: '#664729', roomFg: '#7D5C37', bar: '#BF9259' },
+  { bg: '#F2F6EC', liveBg: '#E0EBD3', fg: '#3D5931', roomFg: '#526940', bar: '#8EA975' },
+] as const;
+
+export const DARK_COURSE_SOFT_PALETTE: readonly CourseSwatch[] = [
+  { bg: '#1E2D3B', liveBg: '#29435A', fg: '#D3E7F8', roomFg: '#9CBAD2', bar: '#79B1D9' },
+  { bg: '#2A293D', liveBg: '#3B3A58', fg: '#E3E0F7', roomFg: '#B8B4D6', bar: '#AAA4E2' },
+  { bg: '#3B292C', liveBg: '#53393D', fg: '#F6DDE0', roomFg: '#D9AEB5', bar: '#D996A2' },
+  { bg: '#20342E', liveBg: '#2F4A40', fg: '#D7EFE4', roomFg: '#A8CDBB', bar: '#80C3A2' },
+  { bg: '#20353B', liveBg: '#294852', fg: '#D5F0F4', roomFg: '#A1CCD4', bar: '#78BFCF' },
+  { bg: '#252F3E', liveBg: '#37465D', fg: '#DCE7F7', roomFg: '#ADBFDD', bar: '#92AED5' },
+  { bg: '#383024', liveBg: '#4B3F2E', fg: '#F9E7CE', roomFg: '#DCC29D', bar: '#D7AB73' },
+  { bg: '#293426', liveBg: '#394832', fg: '#E1F0D7', roomFg: '#B6CEA6', bar: '#A0C288' },
+] as const;
+
+/** Full palette used by the editor and renderer. The original 16 swatches
+ * remain exported as `coursePalette` for compatibility with integrations. */
+export const LIGHT_COURSE_PALETTE_ALL: readonly CourseSwatch[] = [
+  ...LIGHT_COURSE_PALETTE,
+  ...LIGHT_COURSE_SOFT_PALETTE,
+] as const;
+
+export const DARK_COURSE_PALETTE_ALL: readonly CourseSwatch[] = [
+  ...DARK_COURSE_PALETTE,
+  ...DARK_COURSE_SOFT_PALETTE,
+] as const;
+
 export const coursePalette = LIGHT_COURSE_PALETTE;
 
 export function coursePaletteForTheme(resolved: ResolvedTheme): readonly CourseSwatch[] {
-  return resolved === 'dark' ? DARK_COURSE_PALETTE : LIGHT_COURSE_PALETTE;
+  return resolved === 'dark' ? DARK_COURSE_PALETTE_ALL : LIGHT_COURSE_PALETTE_ALL;
+}
+
+export const COURSE_COLOR_NAMES = [
+  '青碧', '春绿', '奶茶', '珊瑚', '藤紫', '海蓝', '青芽', '莓红',
+  '麦黄', '晴蓝', '靛蓝', '湖青', '橙杏', '兰紫', '松绿', '绯红',
+  '雾蓝', '丁香', '蔷薇', '薄荷', '冰川', '云灰', '杏仁', '嫩叶',
+] as const;
+
+// 继续使用 SQLite 的整数 color_index。第 25 位标记自选色，低 24 位保存原始 RGB。
+const CUSTOM_RGB = 0x1000000;
+
+export function encodeCourseColor(raw: string): number | null {
+  const hex = normalizeHexColor(raw);
+  return hex ? CUSTOM_RGB + parseInt(hex.slice(1), 16) : null;
+}
+
+export function customCourseHex(index: number): string | null {
+  if (!Number.isInteger(index) || index < CUSTOM_RGB || index >= CUSTOM_RGB * 2) return null;
+  return '#' + (index - CUSTOM_RGB).toString(16).padStart(6, '0').toUpperCase();
+}
+
+export function normalizeCourseColorIndex(index: number): number {
+  if (customCourseHex(index)) return index;
+  const n = Number.isFinite(index) ? Math.trunc(index) : 0;
+  const size = LIGHT_COURSE_PALETTE_ALL.length;
+  return ((n % size) + size) % size;
+}
+
+const customSwatches = new Map<number, CourseSwatch>();
+
+/** 保留自定义底色并为常规态和进行中态匹配有足够对比度的文字。 */
+export function courseSwatchForIndex(index: number, palette: readonly CourseSwatch[]): CourseSwatch {
+  if (palette[index]) return palette[index];
+  const cached = customSwatches.get(index);
+  if (cached) return cached;
+  const bg = customCourseHex(index);
+  if (!bg) return palette[normalizeCourseColorIndex(index)] ?? palette[0];
+  const { h, s, l } = hexToHsl(bg);
+  const luminance = relativeLuminance(bg);
+  const darkInk = luminance > 0.179;
+  const ink = (lightness: number) => {
+    const color = hslToHex(h, Math.min(54, s), darkInk ? lightness : 100 - lightness);
+    const ratio = (luminance + 0.05) / (relativeLuminance(color) + 0.05);
+    return Math.max(ratio, 1 / ratio) >= 4.5 ? color : darkInk ? '#000000' : '#FFFFFF';
+  };
+  const fg = ink(16);
+  const secondary = ink(27);
+  const roomFg = secondary === '#000000' || secondary === '#FFFFFF' ? fg : secondary;
+  const candidate = hslToHex(h, s, l + (darkInk ? -7 : 7));
+  const liveContrast = (relativeLuminance(candidate) + 0.05) / (relativeLuminance(roomFg) + 0.05);
+  const liveBg = Math.max(liveContrast, 1 / liveContrast) >= 4.5
+    ? candidate : hslToHex(h, s, l + (darkInk ? 7 : -7));
+  const swatch = { bg, liveBg, fg, roomFg, bar: hslToHex(h, Math.min(s, 72), darkInk ? 36 : 76) };
+  // 取色时可连续经过上百个色号。限制驻留量，保留周视图 React.memo 的引用稳定性。
+  if (customSwatches.size >= 96) customSwatches.clear();
+  customSwatches.set(index, swatch);
+  return swatch;
 }
 
 export const spacing = {

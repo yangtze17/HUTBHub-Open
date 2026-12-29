@@ -117,6 +117,19 @@ export const MIGRATIONS: Migration[] = [
     version: 3,
     statements: ['ALTER TABLE courses ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0'],
   },
+  {
+    version: 4,
+    statements: ['ALTER TABLE courses ADD COLUMN week_colors TEXT'],
+  },
+  {
+    // 旧库只能从实际教务课反推导入记录，成绩、考试与手动加课都不算。
+    version: 5,
+    statements: [
+      `INSERT OR IGNORE INTO settings (key, value)
+       SELECT 'importedScheduleTerms', json_group_array(DISTINCT term)
+       FROM courses WHERE is_custom = 0 AND term <> ''`,
+    ],
+  },
 ];
 
 let db: SQLite.SQLiteDatabase | null = null;

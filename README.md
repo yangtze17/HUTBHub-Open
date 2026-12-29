@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="#-下载与安装"><img src="https://img.shields.io/badge/Version-v1.1.0-1E6BFF" alt="Version v1.1.0"></a>
+  <a href="#-下载与安装"><img src="https://img.shields.io/badge/Version-v1.2.0-1E6BFF" alt="Version v1.2.0"></a>
   <a href="#-下载与安装"><img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8.0+"></a>
   <a href="#-开发与构建"><img src="https://img.shields.io/badge/Expo-SDK%2056-000020?logo=expo&logoColor=white" alt="Expo SDK 56"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPLv3"></a>
@@ -21,10 +21,11 @@
 
 ## ✨ 核心特性
 
-- **内置原生多模型 AI 对话（HUTB AI）** — 底部导航栏与侧边栏一键直达内置的原生 Jetpack Compose AI 对话模块（基于开源项目 [newo-ether/Agora](https://github.com/newo-ether/Agora) GPL-3.0，自带多服务商 BYOK 配置、深度思考、Markdown/LaTeX 数学公式渲染、树状分支对话、联网搜索与本地记忆，顶栏支持一键返回主应用）
-- **三套界面风格 + 8 色主题配色 + 实时玻璃通透/磨砂调节** — 内置「原版简约」「液态玻璃（仿 iOS 26 光学凸透镜折射与水滴滑块）」「轻盈灵动（斯涅尔光学折射与清爽分组卡片）」三套界面风格；提供 8 套精选色盘（晴空蓝 / 松石绿 / 丁香紫 / 樱桃粉 / 琥珀金 / 湖水青 / 绯红 / 石墨灰）圆形水波换色；设置页与侧边栏同步支持液态玻璃通透度/磨砂度实时调节
-- **450ms 极速双向圆形明暗切换与 100% 原生 120fps 课程详情弹层** — 明暗主题切换支持 120fps 太阳↔新月同频形变与比例羽化光圈，切后零卡顿可即时交互；课表点按直接调起纯原生 Android `CourseDetailOverlay`（GPU 纹理预烘焙 + `EASE_OUT_QUINT` 丝滑滑入 + 跟手下滑关闭 + 全面屏侧滑返回拦截）
-- **莫兰迪周课表、自定义编辑与可撤销调课/停课** — 16 色柔和莫兰迪卡片网格、今日圆形徽章、正在上课高亮标识；长按课程块或点击「管理」支持手动加课（重导教务自动保留自定义课）、编辑课程、临时/后续调课、取消当天单节课与取消以后安排，全部带二次确认并支持随时一键撤销与历史恢复
+- **内置原生多模型 AI 对话（HUTB AI）** — 底部导航栏与侧边栏一键直达内置的原生 Jetpack Compose AI 对话模块（基于开源项目 [newo-ether/Agora](https://github.com/newo-ether/Agora) GPL-3.0，自带多服务商 BYOK 配置、深度思考、Markdown/LaTeX 数学公式渲染、树状分支对话、联网搜索、本地记忆与首次引导发条机器人交互动效，顶栏支持一键返回主应用）
+- **独立「设置」中心 + 三套界面风格 + 四模式主题配色** — 侧边栏独立「设置」页集中收纳全部偏好；支持「原版简约」「液态玻璃（仿 iOS 26 光学凸透镜折射与水滴滑块）」「轻盈灵动（斯涅尔光学折射与清爽分组卡片）」；主题配色支持 **8 套精选色盘 / 24h 自动轮换 / HSL & HEX 自定义取色 / 免权限跟随桌面壁纸（Material You / WallpaperColors）动态取色**，并支持全局玻璃通透度与磨砂度实时调节
+- **450ms 极速双向圆形明暗切换 & 100% 原生 120fps 立体弹簧课程详情弹层** — 明暗切换支持 120fps 太阳↔新月同频形变与比例羽化光圈；课表点按直接调起纯原生 Android `CourseDetailOverlay`（欠阻尼物理弹簧绽放 + 3D 柔光阴影与课程色淡晕 + 错峰微视差 + 跟手微缩下滑关闭与全面屏侧滑返回拦截）
+- **莫兰迪周课表、按周自定义配色与可撤销调课/停课** — 16 色经典 + 8 色柔彩莫兰迪课块与自定义 HEX/HSL 调色器（支持单周覆盖或全部周次应用，重导教务自动保留自定义配色与自定义课）；支持直达选周、跨周「回到今天」、长按/「管理」编辑调课与停课（全链路二次确认 + 随时一键撤销），按学期持久化导入状态
+- **单手交互打磨、校园搜索与「课间邮局」彩蛋** — 今日课程整行可点、实时上课/下课倒计时与进度条；校园生活页支持本地快速搜索；再次点按当前底栏 Tab 回到顶部；全面适配系统「减弱动态效果」；长按或连续三次点按首页徽章可拆开「课间邮局」校园来信明信片（带随时间走动钟楼表盘、落印邮戳与可点按折返纸船）
 - **南北校区 12 节官方作息表与动态滚动校历** — 内置南/北校区 × 夏季（5 月 1 日起）/ 冬季（10 月 1 日起）作息表并自动随日期切换，支持自定义节次与多学年滚动校历
 - **纯本地 WebView 教务课表导入（带实时进度弹窗）** — 内置浏览器由用户本人手工登录学校官网，自动弹出 120fps 实时进度条弹窗（可随时折叠查看网页），仅在本地解析当前页面 DOM 写入 SQLite（不上传任何凭证或个人数据）
 - **桌面动态课表小组件** — 自适应深浅色桌面小组件（2×2 / 4×2 / 4×4），按课程结束节点自动移除已上完课程，无课时显示友好提示
@@ -34,7 +35,7 @@
 ## 📥 下载与安装
 
 - **国内高速下载源（蒲公英）**：[https://www.pgyer.com/hugongshanghubopen](https://www.pgyer.com/hugongshanghubopen)
-- **GitHub Releases**：在本仓库的 [Releases](https://github.com/yangtze17/HUTBHub-Open/releases) 中下载独立安装包（`HUTBHub-Open-v1.1.0-arm64.apk`，Android 8.0 及以上可用，独立包名 `com.meoo.hutbhub.open`）。
+- **GitHub Releases**：在本仓库的 [Releases](https://github.com/yangtze17/HUTBHub-Open/releases) 中下载独立安装包（`HUTBHub-Open-v1.2.0-arm64.apk`，Android 8.0 及以上可用，独立包名 `com.meoo.hutbhub.open`）。
 - 或按下方说明自行编译。
 
 ## 🔒 数据、隐私与合规说明

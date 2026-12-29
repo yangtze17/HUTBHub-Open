@@ -19,6 +19,8 @@ export interface Course {
   weeks: number[];
   kind: CourseKind;
   colorIndex: number;
+  /** 仅保存与课块常规颜色不同的周次，避免换色改变调课、停课和统计逻辑。 */
+  weekColors?: Record<number, number>;
   /** 是否为用户手动新增的自定义课程（重导教务课表时自动保留） */
   isCustom?: boolean;
 }
@@ -26,6 +28,7 @@ export interface Course {
 export type ScheduleChangeKind =
   | 'add_course'
   | 'edit_course'
+  | 'change_color'
   | 'delete_course'
   | 'reschedule'
   | 'cancel_once'
@@ -186,6 +189,8 @@ export interface AcademicSnapshot {
   hasCustomPeriods: boolean;
   periods: Period[];
   lastImportAt: number;
+  /** 当前学期曾导入教务课程，独立于成绩、考试和课程可见性。 */
+  hasImportedSchedule: boolean;
   showLabCourses: boolean;
   refresh: () => Promise<void>;
 }
